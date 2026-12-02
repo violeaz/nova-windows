@@ -52,9 +52,9 @@ C:\nova\nova-windows\nova\win-setup\setup.bat
 
 此 `nova` 分支基于上游 1.0.5.4，版本为 `1.0.5.4-custom-0.1`。云联想版独立位于 `nova-cloudpinyin` 分支。本分支没有云请求、引擎设置或云候选界面。
 
-保留双拼中英混输、单键字词、简拼、邻键/顺序纠错、候选自动显示与 0～5 秒延迟、小键盘数字编辑、缩写记忆、个人词库上下文分词、CPU/GPU 重载及游戏候选框和 IPC 超时修复。模型路径列表维持禁用的待办状态。
+保留双拼中英混输、单键字词、简拼、邻键/顺序纠错、候选自动显示与 0～5 秒延迟、小键盘数字编辑、英文词与缩写记忆、个人词库上下文分词、CPU/GPU 重载及游戏候选框和 IPC 超时修复。模型路径列表维持禁用的待办状态。
 
-`nova_windows_tree.lua` 提供共用词块解析；`nova_windows_events.lua` 处理本地候选刷新和提交后的缩写记忆。TSF 的输入框类型检查仅保护本地记忆，失败或私有输入框中不学习；候选计时器和通知不依赖它。
+`nova_windows_tree.lua` 提供共用词块解析；`nova_windows_events.lua` 处理本地候选刷新和提交后的英文词与缩写记忆。TSF 的输入框类型检查仅保护本地记忆，失败或私有输入框中不学习；候选计时器和通知不依赖它。
 
 共享方案修改保存在 `nova/windows-schema.patch`，UI 修改保存在 `nova-ui-windows.patch`，模型修改保存在 `nova-lm-windows.patch`。构建脚本对上游组件应用补丁，不能只替换打包目录里的 Lua。
 
@@ -62,3 +62,5 @@ C:\nova\nova-windows\nova\win-setup\setup.bat
 
 
 混合输入优先保持完整音节边界。可用 `lua test/nova_mixed_boundaries.lua` 检查分词边界。
+
+英文原词使用回车提交满三次后保留拼写。`test/nova_literal_words.py` 随输入回归验证学习门槛、词块边界、数字、隐私限制和重启召回，使用独立的合成词库。

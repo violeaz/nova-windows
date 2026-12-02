@@ -79,7 +79,7 @@ end
 -- Walk from syllable boundaries, allowing an acronym to shift the alignment
 -- of everything after it. Require the remaining keys to form complete syllables.
 local function mixed_parts(raw,name,ctx)
-    if not raw:find("%d") then
+    if not raw:find("%d") or (not ctx:get_option("quanpin") and ctx:get_option("english")) then
         return require("nova_windows_mixed").parts(raw,name,quanpin._load())
     end
     local parts,at={},0
@@ -99,7 +99,7 @@ local function mixed_parts(raw,name,ctx)
         at=at+#unit.raw
     end
     for _,part in ipairs(parts) do
-        if part.literal then part.word=spelling.get(part.word) or remembered.get(part.word) or part.word end
+        if part.literal then part.word=remembered.get(part.word) or spelling.get(part.word) or part.word end
     end
     return parts
 end
@@ -118,7 +118,7 @@ local function mixed_candidate(env, raw, name, blocks)
         local a,b=offsets[part.start],offsets[part.stop]
         if not a or not b or b<=a then return end
         if part.word then
-            if part.number or part.stop-part.start>=4 or (part.stop-part.start>=3 and acronyms[raw:sub(part.start+1,part.stop)]) then strong=true end
+            if part.number or part.word:find("%d") or part.stop-part.start>=3 then strong=true end
             if part.word == "AI" then
                 for _, block in ipairs(blocks) do
                     if #parts>1 and block.start==a and block.stop==b and block.text=="艾" then strong=true end
@@ -278,6 +278,10 @@ local function filter(input, env)
         elseif ctx:get_option("english") then
             suggestion,kind=remembered.get(typed(ctx,name)),"nova_mixed"
         end
+        local whole=ctx:get_option("english") and not preserve and remembered.get(typed(ctx,name))
+        if whole and #typed(ctx,name)>=3 then
+            suggestion,promote,kind,mixed=whole,true,"nova_mixed",nil
+        end
     end
     -- All optional Windows additions share one gate. Explicit word focus is a
     -- manual request and remains available while automatic suggestions are off.
@@ -289,7 +293,8 @@ local function filter(input, env)
     end
     local offer=automatic or focused
     local out={}
-    if suggestion and (suggestion ~= text or (mixed and promote)) then
+    if suggestion and (suggestion ~= text or (mixed and promote)
+        or (promote and remembered.get(typed(ctx,name))==suggestion)) then
         local candidate = Candidate(kind, 0, #ctx.input, suggestion, "")
         if promote then
             local line=tree_line(ctx.input, suggestion, complete and text or nil)
@@ -298,7 +303,7 @@ local function filter(input, env)
                 for _,part in ipairs(mixed) do lines[#lines+1]=table.concat(part.fields,"\t") end
                 line=table.concat(lines,"\n")
             end
-            if remembered.get(typed(ctx,name))==suggestion then line=line:gsub("a","wa",1) end
+            if remembered.get(typed(ctx,name))==suggestion and not line:match("^[^a]*"):find("w",1,true) then line=line:gsub("a","wa",1) end
             set_tree(ctx,line)
             out[#out+1]=candidate
         elseif first then

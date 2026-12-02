@@ -1,4 +1,5 @@
 local function func(key,env)
+    require("nova_windows_acronyms").prepare(key,env.engine.context)
     if key.keycode~=0xffffff or key:release() then return 2 end
     env.engine.context:refresh_non_confirmed_composition()
     return 1

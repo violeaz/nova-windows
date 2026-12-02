@@ -25,6 +25,8 @@ if not persist:
     # Only this isolated fixture enables the history-reset hook; all production
     # model scores remain unchanged. Previous test commits must not bias cases.
     schema.write_text(schema.read_text(encoding='utf-8').replace('nova_lm:\n','nova_lm:\n  debug: true\n'),encoding='utf-8')
+import nova_literal_words
+if not persist: nova_literal_words.prepare(user)
 dll_search=os.add_dll_directory(str(stage))
 dll=stage/'rime.dll'
 data=stage/'nova-data'
@@ -132,6 +134,7 @@ if args.model_review or args.model_smoothness:
             r.RimeProcessKey(sid,0xffffff,0);state()
         print('PASS model review reload',gpu,'actual status',actual,flush=True)
     sys.exit()
+nova_literal_words.verify(globals(), persist)
 if persist:
     reset('flypy');typ('sb');assert 'SB' in state()
     print('PASS persisted acronym');sys.exit()
