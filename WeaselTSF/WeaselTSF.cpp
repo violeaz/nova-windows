@@ -41,6 +41,56 @@ WeaselTSF::~WeaselTSF() {
   DllRelease();
 }
 
+void WeaselTSF::_InitCloudNotification() {
+  if (_cloudNotifyWindow) return;
+  WNDCLASSW cls = {};
+  cls.lpfnWndProc = _CloudWindowProc;
+  cls.hInstance = g_hInst;
+  cls.lpszClassName = L"Nova.CloudResult";
+  RegisterClassW(&cls);
+  _cloudNotifyWindow = CreateWindowExW(0, cls.lpszClassName, L"", 0,
+      0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hInst, this);
+}
+
+LRESULT CALLBACK WeaselTSF::_CloudWindowProc(HWND window, UINT message,
+                                            WPARAM wparam, LPARAM lparam) {
+  if (message == WM_NCCREATE) {
+    auto create = reinterpret_cast<CREATESTRUCTW*>(lparam);
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+  }
+  auto self = reinterpret_cast<WeaselTSF*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+  if (message == WM_NOVA_CANDIDATES_READY && self) {
+    self->_RefreshCloudCandidates();
+    return 0;
+  }
+  return DefWindowProcW(window, message, wparam, lparam);
+}
+
+void WeaselTSF::_RefreshCloudCandidates() {
+  // Local idle-time suggestions use this notification too, even with cloud
+  // disabled. Network permission remains enforced by the server separately.
+  if (!_pThreadMgr || !_cloudContext || !_status.composing ||
+      _cloudWindow != GetFocus())
+    return;
+  if (_keyResponsePending || _inEditSession) {
+    _cloudRefreshPending = true;
+    return;  // DoEditSession reposts after consuming the pending key/commit.
+  }
+  _cloudRefreshPending = false;
+  if (!m_client.NovaAction(weasel::NOVA_ACT_REFRESH, 0)) return;
+  weasel::Context context;
+  weasel::Status status;
+  weasel::ResponseParser parser(nullptr, &context, &status, nullptr, &_cand->style());
+  if (!m_client.GetResponseData(std::ref(parser)) || !status.composing) return;
+  // This is a candidate-only update: do not insert text or start an edit session.
+  _status = status;
+  if (_hasPendingUI) {
+    _pendingUIContext = std::make_shared<weasel::Context>(context);
+    _pendingUIStatus = status;
+  }
+  _UpdateUI(context, status);
+}
+
 STDMETHODIMP WeaselTSF::QueryInterface(REFIID riid, void** ppvObject) {
   if (ppvObject == NULL)
     return E_INVALIDARG;
@@ -97,6 +147,12 @@ STDMETHODIMP WeaselTSF::Activate(ITfThreadMgr* pThreadMgr,
 }
 
 STDMETHODIMP WeaselTSF::Deactivate() {
+  if (_cloudNotifyWindow) {
+    DestroyWindow(_cloudNotifyWindow);
+    _cloudNotifyWindow = nullptr;
+    UnregisterClassW(L"Nova.CloudResult", g_hInst);
+  }
+  _ResetCloudInputScope();
   m_client.EndSession();
 
   _InitTextEditSink(com_ptr<ITfDocumentMgr>());
@@ -162,6 +218,7 @@ STDMETHODIMP WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
   if (!_InitThreadFocusSink())
     goto ExitError;
 
+  _InitCloudNotification();
   _EnsureServerConnected();
 
   return S_OK;
@@ -186,6 +243,7 @@ STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
   return S_OK;
 }
 STDMETHODIMP WeaselTSF::OnKillThreadFocus() {
+  _ResetCloudInputScope();
   _AbortComposition();
   return S_OK;
 }
@@ -225,8 +283,10 @@ STDMETHODIMP WeaselTSF::OnActivated(REFCLSID clsid,
 }
 
 void WeaselTSF::_Reconnect() {
+  _ResetCloudInputScope();
   m_client.Disconnect();
   m_client.Connect(NULL);
+  m_client.SetNotificationWindow(_cloudNotifyWindow);
   m_client.StartSession();
   weasel::ResponseParser parser(NULL, NULL, &_status, NULL, &_cand->style());
   bool ok = m_client.GetResponseData(std::ref(parser));
@@ -275,12 +335,13 @@ bool WeaselTSF::_EnsureServerConnected() {
       if (!m_client.Echo() && GetLastError() != ERROR_ALREADY_EXISTS &&
           !count_server_process()) {
         std::wstring dir = _GetRootDir();
-        std::thread th([dir, this]() {
+        DllAddRef();
+        std::thread th([dir]() {
           ShellExecuteW(NULL, L"open", (dir + L"\\start_service.bat").c_str(),
                         NULL, dir.c_str(), SW_HIDE);
-          // wait 500ms, then reconnect
-          std::this_thread::sleep_for(std::chrono::milliseconds(500));
-          _Reconnect();
+          // TSF objects and pipe state belong to the input thread. Reconnect
+          // there on its next key, never through a detached raw this pointer.
+          DllRelease();
         });
         th.detach();
       }

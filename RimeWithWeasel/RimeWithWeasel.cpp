@@ -10,8 +10,11 @@
 #include <array>
 #include <vector>
 #include <regex>
+#include <string_view>
 #include <rime_api.h>
 #include <NovaOptions.h>
+#include <NovaModelSettings.h>
+#include "NovaCloudPinyin.h"
 
 #define TRANSPARENT_COLOR 0x00000000
 
@@ -40,8 +43,15 @@ static bool FillNovaData(RimeSessionId session_id, NovaData& nova) {
   nova.has_tree = NovaProperty(session_id, "nova_tree", 8192, nova.tree);
   nova.has_list = NovaProperty(session_id, "nova_list", 1024, nova.list);
   if (!nova.has_tree && !nova.has_list) {
-    nova.clear();
-    return false;
+    // Recognizer/Shift-uppercase input has no Chinese word tree. It still
+    // belongs to Nova and must not fall back to the legacy grey candidate UI.
+    RIME_STRUCT(RimeStatus, status);
+    bool is_nova = false;
+    if (rime_api->get_status(session_id, &status)) {
+      is_nova = status.schema_id && strcmp(status.schema_id, "nova") == 0;
+      rime_api->free_status(&status);
+    }
+    if (!is_nova) return false;
   }
   nova.has_cursor = NovaProperty(session_id, "nova_cursor", 32, nova.cursor);
   nova.has_raw = NovaProperty(session_id, "nova_qp_raw", 4096, nova.qp_raw);
@@ -49,6 +59,12 @@ static bool FillNovaData(RimeSessionId session_id, NovaData& nova) {
   nova.has_caret = NovaProperty(session_id, "nova_qp_caret", 64, nova.qp_caret);
   const char* input = rime_api->get_input(session_id);
   nova.input = input ? string_to_wstring(input, CP_UTF8) : std::wstring();
+  if (!nova.has_tree && !nova.has_list) {
+    // Raw text is the composing string; stale pinyin maps belong to the last
+    // Chinese composition and must not alter an uppercase/URL input.
+    nova.has_raw = nova.has_map = nova.has_cursor = nova.has_caret = false;
+    nova.qp_raw.clear(); nova.qp_map.clear(); nova.cursor.clear(); nova.qp_caret.clear();
+  }
   nova.on = true;
   return true;
 }
@@ -74,6 +90,9 @@ RimeWithWeaselHandler::RimeWithWeaselHandler(UI* ui)
   m_ui->InServer() = true;
   rime_api = rime_get_api();
   assert(rime_api);
+  const DWORD no_queries = 0;
+  RegSetKeyValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, L"NovaCloudState", REG_DWORD, &no_queries, sizeof(no_queries));
+  RegSetKeyValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, L"NovaCloudRequests", REG_DWORD, &no_queries, sizeof(no_queries));
   m_pid = GetCurrentProcessId();
   uint16_t msbit = 0;
   for (auto i = 31; i >= 0; i--) {
@@ -145,6 +164,8 @@ void RimeWithWeaselHandler::Initialize() {
   LOG(INFO) << "Initializing la rime.";
   LOG(INFO) << "calling rime_api->initialize";
   rime_api->initialize(NULL);
+  m_nova_model_dirty = true;
+  _PollNovaModel();
   LOG(INFO) << "starting Rime maintenance";
   if (rime_api->start_maintenance(/*full_check = */ False)) {
     m_disabled = true;
@@ -300,6 +321,16 @@ void RimeWithWeaselHandler::UpdateColorTheme(BOOL darkMode) {
   m_ui->style() = get_session_status(m_active_session).style;
 }
 
+// Include the typed layout spelling: editing can preserve the normalized code.
+static std::string SuggestionInput(RimeSessionId session) {
+  const char* input = rime_api->get_input(session);
+  if (!input || !*input) return {};
+  std::string result(input);
+  char raw[4096] = {};
+  rime_api->get_property(session, "nova_qp_raw", raw, sizeof(raw));
+  return result + '\n' + raw;
+}
+
 BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
                                             WeaselSessionId ipc_id,
                                             EatLine eat) {
@@ -308,19 +339,51 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
   if (m_disabled)
     return FALSE;
   RimeSessionId session_id = to_session_id(ipc_id);
-  if (m_nova_dirty.exchange(false)) {
-    for (const auto& pair : m_session_status_map)
-      if (pair.second.session_id)
-        _ApplyNovaOptions(pair.second.session_id);
+  auto& session = get_session_status(ipc_id);
+  const bool cloud_allowed = (keyEvent.mask & kCloudPinyinAllowed) != 0;
+  if (session.cloud_allowed != cloud_allowed) {
+    session.cloud_allowed = cloud_allowed;
+    session.cloud_scope = cloud_allowed ? 8 : 5;
+    rime_api->set_property(session_id, "nova_cloud_private", cloud_allowed ? "" : "1");
+    if (!cloud_allowed) {
+      rime_api->set_property(session_id, "nova_cloud_result", "");
+      rime_api->set_property(session_id, "nova_cloud_commit", "");
+    }
   }
+  keyEvent.mask &= ~kCloudPinyinAllowed;
+  _ApplyPendingNovaOptions();
   if (_NovaLeftShift(keyEvent, session_id)) {
     _Respond(ipc_id, eat);
     _UpdateUI(ipc_id);
     m_active_session = ipc_id;
     return TRUE;
   }
+  const auto previous_input = SuggestionInput(session_id);
+  const bool was_waiting = session.suggestion_due != 0;
+  const auto key = keyEvent.keycode;
+  const bool editing = !(keyEvent.mask & ibus::Modifier::RELEASE_MASK) &&
+      ((key >= 'a' && key <= 'z') || (key >= 'A' && key <= 'Z') ||
+       key == '\'' || key == 0xff08 || key == 0xffff ||
+       (key >= 0xffb0 && key <= 0xffb9));
+  // Close before translation so rapid typing does not run extra hypotheses.
+  const bool delay_edit = editing && m_automatic_suggestions && m_suggestion_delay_ms &&
+      !rime_api->get_option(session_id, "quanpin") &&
+      !rime_api->get_option(session_id, "ascii_mode");
+  if (delay_edit)
+    rime_api->set_property(session_id, "nova_suggestions_waiting", "1");
   Bool handled = rime_api->process_key(session_id, keyEvent.keycode,
                                        expand_ibus_modifier(keyEvent.mask));
+  if (SuggestionInput(session_id) != previous_input) {
+    _ScheduleSuggestions(session);
+  } else {
+    rime_api->set_property(session_id, "nova_suggestions_waiting", was_waiting ? "1" : "");
+  }
+  // A non-edit key may replace input (selection), or an edit may do nothing.
+  // Refresh only when the state used during translation was different.
+  const bool translated_waiting = was_waiting || delay_edit;
+  if (translated_waiting != (session.suggestion_due != 0) &&
+      !SuggestionInput(session_id).empty())
+    rime_api->process_key(session_id, ibus::VoidSymbol, 0);
   // vim_mode when keydown only
   if (!handled && !(keyEvent.mask & ibus::Modifier::RELEASE_MASK)) {
     bool isVimBackInCommandMode =
@@ -462,11 +525,38 @@ bool RimeWithWeaselHandler::NovaAction(int kind,
   constexpr int kKeyPageUp = 0xff55, kKeyPageDown = 0xff56, kKeyF20 = 0xffd1;
   bool res = false;
   switch (kind) {
+    case NOVA_ACT_REFRESH:
+      if (m_active_session != ipc_id) return false;
+      return _Respond(ipc_id, eat);
+    case NOVA_ACT_CLOUD_SCOPE: {
+      if (value < 5 || value > 8)
+        return false;
+      auto& status = get_session_status(ipc_id);
+      // Ignore a delayed permission reply from a field that has lost focus.
+      if (m_active_session != ipc_id)
+        return false;
+      status.cloud_scope = value;
+      status.cloud_allowed = value == 8;
+      rime_api->set_property(session, "nova_cloud_private", status.cloud_allowed ? "" : "1");
+      if (!status.cloud_allowed) {
+        rime_api->set_property(session, "nova_cloud_result", "");
+        rime_api->set_property(session, "nova_cloud_commit", "");
+      }
+      // Rebuild the query for the final key after an asynchronous scope check.
+      rime_api->process_key(session, ibus::VoidSymbol, 0);
+      res = true;
+      break;
+    }
     case NOVA_ACT_SELECT:
       res = rime_api->select_candidate_on_current_page(session, (size_t)value);
       break;
     case NOVA_ACT_PIN:
-      res = rime_api->process_key(session, 0x30 + value, 0);
+      if (value > 9) {
+        rime_api->set_property(session, "nova_pick", std::to_string(value).c_str());
+        res = rime_api->process_key(session, kKeyF20, 0);
+      } else if (value > 0) {
+        res = rime_api->process_key(session, 0x30 + value, 0);
+      }
       break;
     case NOVA_ACT_CURSOR:
       rime_api->set_property(session, "nova_cursor",
@@ -495,6 +585,9 @@ void RimeWithWeaselHandler::FocusIn(DWORD client_caps, WeaselSessionId ipc_id) {
              << ", client_caps = " << client_caps;
   if (m_disabled)
     return;
+  _ScheduleSuggestions(get_session_status(ipc_id));
+  if (!get_session_status(ipc_id).suggestion_input.empty())
+    rime_api->process_key(to_session_id(ipc_id), ibus::VoidSymbol, 0);
   _UpdateUI(ipc_id);
   m_active_session = ipc_id;
 }
@@ -506,8 +599,153 @@ void RimeWithWeaselHandler::FocusOut(DWORD param, WeaselSessionId ipc_id) {
   if (m_ui)
     m_ui->Hide();
   m_active_session = 0;
+  if (auto session = m_session_status_map.find(ipc_id); session != m_session_status_map.end()) {
+    session->second.suggestion_due = 0;
+    session->second.suggestion_input.clear();
+  }
+  if (auto session = m_session_status_map.find(ipc_id);
+      session != m_session_status_map.end() && session->second.cloud_allowed) {
+    session->second.cloud_allowed = false;
+    session->second.cloud_scope = 5;
+    rime_api->set_property(session->second.session_id, "nova_cloud_private", "1");
+    rime_api->set_property(session->second.session_id, "nova_cloud_result", "");
+    rime_api->set_property(session->second.session_id, "nova_cloud_commit", "");
+  }
   if (!m_disabled && RIME_API_AVAILABLE(rime_api, cleanup_stale_sessions))
     rime_api->cleanup_stale_sessions();
+}
+
+void RimeWithWeaselHandler::PollBackgroundTasks() {
+  if (m_disabled)
+    return;
+  _PollNovaModel();
+  if (_ApplyPendingNovaOptions()) {
+    const auto active = m_session_status_map.find(m_active_session);
+    if (active != m_session_status_map.end() && !SuggestionInput(active->second.session_id).empty()) {
+      rime_api->process_key(active->second.session_id, ibus::VoidSymbol, 0);
+      _UpdateUI(m_active_session);
+      if (active->second.notification_window)
+        PostMessageW(active->second.notification_window, WM_NOVA_CANDIDATES_READY, 0, 0);
+    }
+  }
+  _PollSuggestions();
+  _PollCloudPinyin();
+}
+
+void RimeWithWeaselHandler::_ScheduleSuggestions(SessionStatus& session) {
+  session.suggestion_input = SuggestionInput(session.session_id);
+  const bool eligible = m_automatic_suggestions && !rime_api->get_option(session.session_id, "quanpin") &&
+      !rime_api->get_option(session.session_id, "ascii_mode");
+  session.suggestion_due = eligible && m_suggestion_delay_ms && !session.suggestion_input.empty()
+      ? GetTickCount64() + m_suggestion_delay_ms : 0;
+  rime_api->set_property(session.session_id, "nova_suggestions_waiting",
+                         session.suggestion_due ? "1" : "");
+}
+
+void RimeWithWeaselHandler::_PollSuggestions() {
+  const auto active = m_session_status_map.find(m_active_session);
+  if (m_nova_dirty || !m_active_session || active == m_session_status_map.end()) return;
+  auto& session = active->second;
+  if (!session.suggestion_due) return;
+  // Committing, clearing or switching to ASCII cancels stale callbacks.
+  if (session.suggestion_input != SuggestionInput(session.session_id) ||
+      rime_api->get_option(session.session_id, "ascii_mode")) {
+    session.suggestion_due = 0;
+    rime_api->set_property(session.session_id, "nova_suggestions_waiting", "");
+    return;
+  }
+  if (GetTickCount64() < session.suggestion_due) return;
+  session.suggestion_due = 0;
+  rime_api->set_property(session.session_id, "nova_suggestions_waiting", "");
+  rime_api->process_key(session.session_id, ibus::VoidSymbol, 0);
+  _UpdateUI(m_active_session);
+  if (session.notification_window)
+    PostMessageW(session.notification_window, WM_NOVA_CANDIDATES_READY, 0, 0);
+}
+
+void RimeWithWeaselHandler::_PollNovaModel() {
+  const auto* module = rime_api->find_module("nova_lm");
+  const auto* api = module && module->get_api
+                        ? reinterpret_cast<const nova::ModelApi*>(module->get_api())
+                        : nullptr;
+  auto status = nova::ModelStatus::Unavailable;
+  const bool reload = m_nova_model_dirty.exchange(false);
+  if (RIME_PROVIDED(api, reload) && RIME_PROVIDED(api, status)) {
+    if (reload) {
+      api->reload(nova::model_gpu());
+      for (const auto& [id, session] : m_session_status_map)
+        rime_api->set_property(session.session_id, "nova_lm_ready", "");
+    }
+    status = api->status();
+  }
+  if (reload || status != m_nova_model_status) {
+    m_nova_model_status = status;
+    nova::set_model_status(status);
+  }
+}
+
+void RimeWithWeaselHandler::_PollCloudPinyin() {
+  const auto active = m_session_status_map.find(m_active_session);
+  RimeSessionId session_id = 0;
+  char query[1024] = {};
+  if (!m_disabled && !m_nova_dirty && m_active_session && active != m_session_status_map.end() &&
+      active->second.cloud_allowed && active->second.session_id) {
+    session_id = active->second.session_id;
+    if (rime_api->get_option(session_id, "cloud_pinyin") &&
+        !rime_api->get_option(session_id, "ascii_mode")) {
+      char navigation[2] = {};
+      const char* input = rime_api->get_input(session_id);
+      if (input && *input && !rime_api->get_property(session_id, "nova_list", navigation, sizeof(navigation)) &&
+          rime_api->get_property(session_id, "nova_cloud_query", query, sizeof(query)) &&
+          query[sizeof(query) - 1] == '\0') {
+        const std::string prefix = std::string(input) + '|';
+        if (std::string_view(query).substr(0, prefix.size()) != prefix)
+          query[0] = '\0';
+      } else {
+        query[0] = '\0';
+      }
+    }
+  }
+  if (query[0] && !m_cloud_pinyin)
+    m_cloud_pinyin = std::make_unique<nova::CloudPinyin>();
+  const auto candidate = m_cloud_pinyin
+      ? m_cloud_pinyin->Poll(query, static_cast<nova::CloudEngine>(nova::cloud_engine()))
+      : std::string();
+  // Status only: never persist the user's spelling or cloud response here.
+  static DWORD previous_state = ~0u, previous_count = ~0u;
+  DWORD state = m_cloud_pinyin ? m_cloud_pinyin->status() : 0;
+  DWORD count = m_cloud_pinyin ? m_cloud_pinyin->requests() : 0;
+  if (active != m_session_status_map.end() && !active->second.cloud_allowed)
+    state = active->second.cloud_scope;
+  if (session_id && query[0] && !candidate.empty()) {
+    char display[32] = {};
+    rime_api->get_property(session_id, "nova_cloud_display", display, sizeof(display));
+    if (strcmp(display,"identical")==0) state=8;
+    else if (strcmp(display,"shown")==0) state=9;
+    else if (strcmp(display,"unusable")==0) state=10;
+  } else if (session_id && !query[0] && rime_api->get_option(session_id,"cloud_pinyin")) {
+    const char* current=rime_api->get_input(session_id);
+    if (current && *current) state=11;
+  }
+  if (state != previous_state || count != previous_count) {
+    RegSetKeyValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, L"NovaCloudState", REG_DWORD, &state, sizeof(state));
+    RegSetKeyValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, L"NovaCloudRequests", REG_DWORD, &count, sizeof(count));
+    previous_state = state; previous_count = count;
+  }
+  if (candidate.empty())
+    return;
+  const std::string result = std::string(query) + '|' + candidate;
+  char previous[2048] = {};
+  if (rime_api->get_property(session_id, "nova_cloud_result", previous, sizeof(previous)) &&
+      previous[sizeof(previous) - 1] == '\0' && result == previous)
+    return;
+  rime_api->set_property(session_id, "nova_cloud_result", result.c_str());
+  rime_api->process_key(session_id, ibus::VoidSymbol, 0);
+  _UpdateUI(m_active_session);
+  // The candidate panel lives inside the client process. Updating the server's
+  // notification UI alone cannot redraw it after the last physical key.
+  if (active->second.notification_window)
+    PostMessageW(active->second.notification_window, WM_NOVA_CLOUD_RESULT, 0, 0);
 }
 
 void RimeWithWeaselHandler::UpdateInputPosition(RECT const& rc,
@@ -575,6 +813,15 @@ void RimeWithWeaselHandler::_ReadClientInfo(WeaselSessionId ipc_id,
     // file ends
     if (line == L".")
       break;
+    const std::wstring window_key = L"session.notification_window=";
+    if (starts_with(line, window_key)) {
+      const auto number = line.substr(window_key.size());
+      wchar_t* end = nullptr;
+      const auto value = wcstoull(number.c_str(), &end, 10);
+      HWND window = reinterpret_cast<HWND>(static_cast<UINT_PTR>(value));
+      if (end != number.c_str() && !*end && IsWindow(window))
+        get_session_status(ipc_id).notification_window = window;
+    }
     const std::wstring kClientAppKey = L"session.client_app=";
     if (starts_with(line, kClientAppKey)) {
       std::wstring lwr = line;
@@ -644,9 +891,25 @@ void RimeWithWeaselHandler::EndMaintenance() {
 }
 
 // 单选组每一项都设，选中的为真；和 Mac 版 NovaOptions.all 一样。
+bool RimeWithWeaselHandler::_ApplyPendingNovaOptions() {
+  if (!m_nova_dirty.exchange(false)) return false;
+  for (auto& pair : m_session_status_map) {
+    if (!pair.second.session_id) continue;
+    _ApplyNovaOptions(pair.second.session_id);
+    _ScheduleSuggestions(pair.second);
+  }
+  return true;
+}
+
 void RimeWithWeaselHandler::_ApplyNovaOptions(RimeSessionId session_id) {
+  // A settings/provider change invalidates the visible reply, while worker
+  // results stay isolated by provider in CloudPinyin's cache.
+  rime_api->set_property(session_id, "nova_cloud_result", "");
   if (!session_id)
     return;
+  m_suggestion_delay_ms = nova::suggestion_delay_ms();
+  m_automatic_suggestions = nova::automatic_suggestions();
+  rime_api->set_property(session_id, "nova_suggestions_manual", m_automatic_suggestions ? "" : "1");
   const std::wstring cur = nova::layout();
   for (const auto& l : nova::kLayouts)
     rime_api->set_option(session_id, l.option, Bool(cur == l.key));

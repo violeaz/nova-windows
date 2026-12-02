@@ -1,4 +1,5 @@
 #pragma once
+#include <NovaCloudInputScope.h>
 
 #include "Globals.h"
 #include <WeaselIPC.h>
@@ -181,7 +182,8 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   BOOL _InitKeyEventSink();
   void _UninitKeyEventSink();
-  void _ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten);
+  void _ProcessKeyEvent(ITfContext* context, WPARAM wParam, LPARAM lParam,
+                        BOOL* pfEaten);
 
   BOOL _InitPreservedKey();
   void _UninitPreservedKey();
@@ -215,6 +217,19 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   DWORD _dwTextEditSinkCookie, _dwTextLayoutSinkCookie;
   BYTE _lpbKeyState[256];
   BOOL _fTestKeyDownPending, _fTestKeyUpPending;
+
+  void _InitCloudNotification();
+  void _RefreshCloudCandidates();
+  static LRESULT CALLBACK _CloudWindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
+  HWND _cloudNotifyWindow = nullptr;
+  bool _keyResponsePending = false;
+  bool _inEditSession = false;
+  bool _cloudRefreshPending = false;
+  void _ResetCloudInputScope();
+  void _UpdateCloudInputScope(TfEditCookie cookie);
+  com_ptr<ITfContext> _cloudContext;
+  HWND _cloudWindow = nullptr;
+  nova::CloudInputScope _cloudScope = nova::CloudInputScope::Pending;
 
   com_ptr<ITfContext> _pEditSessionContext;
   std::wstring _editSessionText;

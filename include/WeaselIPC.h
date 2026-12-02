@@ -40,6 +40,9 @@ enum WEASEL_IPC_COMMAND {
 // Posted by WeaselTrayIcon to the server window so that Shell_NotifyIcon runs
 // on the server message thread instead of a pipe worker thread.
 #define WM_WEASEL_SERVICE_NOTIFY (WEASEL_IPC_LAST_COMMAND + 200)
+#define WM_NOVA_CANDIDATES_READY (WM_APP + 0x371)
+// Compatibility name for the original cloud-only notification.
+#define WM_NOVA_CLOUD_RESULT WM_NOVA_CANDIDATES_READY
 
 namespace weasel {
 // Same numbering as NovaUIActionKind (nova-ui), plus paging.
@@ -49,6 +52,8 @@ enum NovaActionKind {
   NOVA_ACT_FOCUS = 2,   // unused on the wire (client maps it to CURSOR)
   NOVA_ACT_CURSOR = 3,  // move raw-letter cursor before letter `value`
   NOVA_ACT_PAGE = 4,    // value 1 = page up, 0 = page down
+  NOVA_ACT_REFRESH = 7,  // fetch current candidates without injecting a key
+  NOVA_ACT_CLOUD_SCOPE = 6,  // resolved input scope after an edit session
   NOVA_ACT_LETTER = 5   // quanpin: move pinyin cursor before pinyin letter `value`
 };
 
@@ -95,6 +100,7 @@ struct RequestHandler {
   }
   virtual void FocusIn(DWORD param, DWORD session_id) {}
   virtual void FocusOut(DWORD param, DWORD session_id) {}
+  virtual void PollBackgroundTasks() {}
   virtual void UpdateInputPosition(RECT const& rc, DWORD session_id) {}
   virtual void StartMaintenance() {}
   virtual void EndMaintenance() {}
@@ -130,6 +136,7 @@ class Client {
   // 终止服务
   void ShutdownServer();
   // 發起會話
+  void SetNotificationWindow(HWND window);
   void StartSession();
   // 結束會話
   void EndSession();

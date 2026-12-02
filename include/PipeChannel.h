@@ -34,6 +34,7 @@ class PipeChannelBase {
   /* Try to connect for one time */
   HANDLE _TryConnect();
   size_t _WritePipe(HANDLE p, size_t s, char* b);
+  BOOL _Io(HANDLE pipe, void* data, DWORD size, DWORD* transferred, bool write);
   void _FinalizePipe(HANDLE& p);
   void _Receive(HANDLE pipe, LPVOID msg, size_t rec_len);
   /* Try to get a connection from client */
@@ -123,11 +124,19 @@ class PipeChannel : public PipeChannelBase {
     // SEH exception, which C++ catch cannot stop and which kills the host.
     if (!_Ensure()) {
       ClearBufferStream();
+      memset(_GetContext()->buffer.get(), 0, buff_size);
       throw static_cast<DWORD>(ERROR_PIPE_NOT_CONNECTED);
     }
     HANDLE* phandle = _GetPipeHandle();
-    _Send(*phandle, msg);
-    return _ReceiveResponse();
+    try {
+      _Send(*phandle, msg);
+      return _ReceiveResponse();
+    } catch (...) {
+      _FinalizePipe(*phandle);
+      ClearBufferStream();
+      memset(_GetContext()->buffer.get(), 0, buff_size);
+      throw;
+    }
   }
 
   void ClearBufferStream() {
@@ -171,24 +180,8 @@ class PipeChannel : public PipeChannelBase {
     if (data_sz > buff_size)
       data_sz = buff_size;
 
-    try {
-      _WritePipe(pipe, data_sz, pbuff);
-    } catch (...) {
-      _Reconnect();
-      // Was _WritePipe(_GetPipeHandle(), ...): that passed the address of the
-      // handle (HANDLE*) as the handle itself.
-      HANDLE* phandle = _GetPipeHandle();
-      if (_Invalid(*phandle)) {
-        ClearBufferStream();
-        throw static_cast<DWORD>(ERROR_PIPE_NOT_CONNECTED);
-      }
-      try {
-        _WritePipe(*phandle, data_sz, pbuff);
-      } catch (...) {
-        ClearBufferStream();
-        throw;
-      }
-    }
+    // Never replay a timed-out key: the server may already have processed it.
+    _WritePipe(pipe, data_sz, pbuff);
     ClearBufferStream();
   }
 

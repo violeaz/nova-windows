@@ -19,7 +19,7 @@
 #   4. makensis output/nova.nsi。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${NOVA_VERSION:-1.0.5}"
+VERSION="${NOVA_VERSION:-1.0.5.4-custom-cloudpinyin-0.1}"
 HOST="${NOVA_WIN_HOST:-192.168.1.3}"
 WUSER="${NOVA_WIN_USER:-oliver}"
 MACOS="${NOVA_MACOS_DIR:-../nova-macos}"
@@ -41,7 +41,7 @@ wget_() { scp -q -F "$SSHCFG" "$W:$1" "$2" || { echo "下载失败：$1"; exit 1
 if [ -z "${NOVA_SKIP_BUILD:-}" ]; then
   echo "== 拷源码到 Windows"
   files=$( { git diff --name-only "$UPSTREAM_BASE"; git ls-files --others --exclude-standard; } \
-    | grep -E '\.(cpp|h|hpp|rc|vcxproj|filters|ico|bat)$' | sort -u)
+    | grep -E '\.(cpp|h|hpp|rc|vcxproj|filters|ico|bat|patch)$' | sort -u)
   for d in $(for f in $files; do dirname "$f"; done | sort -u); do
     wssh "if not exist C:\\nova\\nova-windows\\${d//\//\\} mkdir C:\\nova\\nova-windows\\${d//\//\\}" >/dev/null
   done
@@ -67,6 +67,13 @@ if [ -z "${NOVA_SKIP_BUILD:-}" ]; then
   done
   wget_ "C:/nova/src/librime/dist/lib/rime.dll" output/
   wget_ "C:/nova/src/librime/dist/bin/rime_deployer.exe" output/
+  mkdir -p output/ggml-runtime
+  for f in ggml.dll ggml-base.dll ggml-cpu.dll ggml-vulkan.dll; do
+    rm -f "output/ggml-runtime/$f"
+    if wssh "if exist C:\\nova\\ggml-vulkan-install\\bin\\$f echo GGML_RUNTIME" | grep -q '^GGML_RUNTIME'; then
+      wget_ "C:/nova/nova-windows/output/ggml-runtime/$f" output/ggml-runtime/
+    fi
+  done
 fi
 cp LICENSE.txt output/LICENSE.txt
 
@@ -75,6 +82,7 @@ D=output/nova-data
 rm -rf "$D"
 mkdir -p "$D"
 rsync -a --exclude squirrel.yaml --exclude installation.yaml --exclude user.yaml "$SS/" "$D/"
+bash nova/prepare-windows-schema.sh "$D"
 cp output/data/weasel.yaml nova/help.html "$D/"
 xz -dc "$D/nova_aux/nova_wx.base.xz" >"$D/nova_aux/nova_wx.base.txt"
 rm "$D/nova_aux/nova_wx.base.xz"
@@ -86,6 +94,6 @@ echo "数据 $(du -sh "$D" | cut -f1)"
 echo "== 打包"
 mkdir -p output/archives
 # 版本信息要四段：1.0.5 -> 1.0.5.0，1.0.5.1 不变
-VI_VERSION="$(echo "$VERSION.0.0.0" | cut -d. -f1-4)"
+VI_VERSION="$(echo "${VERSION%%-*}.0.0.0" | cut -d. -f1-4)"
 (cd output && makensis -V2 -DNOVA_VERSION="$VERSION" -DNOVA_VI_VERSION="$VI_VERSION" nova.nsi)
 ls -la "output/archives/Nova-$VERSION-installer.exe"

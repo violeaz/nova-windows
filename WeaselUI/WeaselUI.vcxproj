@@ -315,6 +315,7 @@
     <ClInclude Include="VerticalLayout.h" />
     <ClInclude Include="VHorizontalLayout.h" />
     <ClInclude Include="WeaselPanel.h" />
+    <ClInclude Include="NovaCompatPanel.h" />
     <ClInclude Include="..\include\WeaselUI.h" />
   </ItemGroup>
   <ItemGroup>

@@ -1,0 +1,180 @@
+--- a/include/nova_ui.h
++++ b/include/nova_ui.h
+@@ -39,6 +39,8 @@
+   NOVA_COLOR_SHARE,      /* 词频比例的小字 */
+   NOVA_COLOR_BLACK,      /* 焦点块（黄底）上的字 */
+   NOVA_COLOR_CHIP_TEXT,  /* 蓝、橙、紫、绿词块上的字（主题里是 chip_text；默认白） */
++  NOVA_COLOR_CLOUD,      /* pending cloud correction */
++  NOVA_COLOR_CLOUD_TEXT,
+   NOVA_COLOR_COUNT
+ } NovaUIColor;
+ 
+@@ -64,6 +66,7 @@
+ 
+ typedef struct {
+   const char* text;
++  int cloud;     /* pending cloud alternative */
+   int has_share; /* 词库里没有比例时为 0 */
+   int share;     /* 在同一段候选里占的词频比例（0-100），不是真实概率 */
+ } NovaUIChoice;
+--- a/src/model.cc
++++ b/src/model.cc
+@@ -53,6 +53,7 @@
+ static void FillChoice(const std::string& field, std::string* text_storage, NovaUIChoice* choice) {
+   std::vector<std::string> parts = Split(field, '\x1F', false);
+   *text_storage = parts.empty() ? "" : parts[0];
++  choice->cloud = parts.size() > 1 && parts[1] == "q";
+   choice->has_share = 0;
+   choice->share = 0;
+   int share = 0;
+@@ -154,12 +155,16 @@
+ 
+ // 绿：用户选过。紫：语法推翻了词频（多半是对的）。橙：解码器拿不准。见 nova_sentences.lua 的 measure_block。
+ NovaUIColor nova_ui_block_color(const NovaUIBlock* b) {
++  if (b->flags && std::strchr(b->flags, 'q')) return NOVA_COLOR_CLOUD;
++  if (b->flags && std::strchr(b->flags, 'w')) return NOVA_COLOR_PURPLE;
+   if (b->pinned) return NOVA_COLOR_GREEN;
+   if (b->corrected) return NOVA_COLOR_PURPLE;
+   return b->uncertain ? NOVA_COLOR_ORANGE : NOVA_COLOR_BLUE;
+ }
+ 
+ const char* nova_ui_block_tone(const NovaUIBlock* b) {
++  if (b->flags && std::strchr(b->flags, 'q')) return "cloud";
++  if (b->flags && std::strchr(b->flags, 'w')) return "purple";
+   if (b->pinned) return "green";
+   if (b->corrected) return "purple";
+   return b->uncertain ? "orange" : "blue";
+@@ -194,6 +199,8 @@
+   switch (color) {
+     case NOVA_COLOR_BLUE: rgb(0x2f, 0x6f, 0xde); break;
+     case NOVA_COLOR_ORANGE: rgb(0xd2, 0x66, 0x24); break;
++    case NOVA_COLOR_CLOUD: rgb(0xcc, 0xb5, 0xef); break;
++    case NOVA_COLOR_CLOUD_TEXT: rgb(0x3a, 0x25, 0x5a); break;
+     case NOVA_COLOR_PURPLE: rgb(0x7b, 0x48, 0xd8); break;
+     case NOVA_COLOR_GREEN: rgb(0x1f, 0x9d, 0x6b); break;
+     // 焦点块要在深浅窗口上都醒目，白色和黑色都不行。
+--- a/src/layout.cc
++++ b/src/layout.cc
+@@ -7,6 +7,7 @@
+ #endif
+ #include <algorithm>
+ #include <cmath>
++#include <cstring>
+ #include <memory>
+ #include <set>
+ #include <string>
+@@ -80,7 +81,7 @@
+ 
+ struct AltCell {
+   std::string label, text, share;
+-  bool has_share;
++  bool has_share, cloud;
+   double label_width, text_width, width;
+ };
+ 
+@@ -236,12 +237,18 @@
+     AltCell cell;
+     cell.label = std::to_string(number);
+     cell.text = choice.text ? choice.text : "";
++    cell.cloud = choice.cloud;
+     cell.has_share = s_.show_share && choice.has_share;
+     if (cell.has_share) cell.share = std::to_string(choice.share);
+     cell.label_width = Width(cell.label, NOVA_FONT_LABEL);
+     cell.text_width = Width(cell.text, NOVA_FONT_BODY);
+     cell.width = kAltPadding * 2 + std::ceil(cell.label_width) + kLabelGap + std::ceil(cell.text_width);
++    if (cell.cloud) cell.width += 28;
+     return cell;
++  }
++
++  static bool IsCloud(const NovaUIBlock& block) {
++    return block.flags && std::strchr(block.flags, 'q');
+   }
+ 
+   Column Measure(const NovaUIBlock& block, int index, int first_label, bool shows) const {
+@@ -250,6 +257,7 @@
+     column.block = &block;
+     column.chip = block.word.text ? block.word.text : "";
+     column.chip_width = std::ceil(Width(column.chip, NOVA_FONT_BODY)) + s_.chip_padding * 2;
++    if (IsCloud(block)) column.chip_width += 28;
+     if (shows) {
+       for (int i = 0; i < block.alt_count; i++) column.cells.push_back(MakeAlt(block.alts[i], first_label + i));
+     }
+@@ -316,8 +324,18 @@
+     // 焦点块换底色，不用描边。
+     AddBox(boxes_, rect, s_.chip_radius, column.block->focused ? NOVA_COLOR_FOCUS : nova_ui_block_color(column.block));
+     AddHit(rect, NOVA_ACTION_FOCUS, column.index);
+-    AddRun(column.chip, NOVA_FONT_BODY, column.block->focused ? NOVA_COLOR_BLACK : NOVA_COLOR_CHIP_TEXT,
++    AddRun(column.chip, NOVA_FONT_BODY, column.block->focused ? NOVA_COLOR_BLACK :
++           IsCloud(*column.block) ? NOVA_COLOR_CLOUD_TEXT : NOVA_COLOR_CHIP_TEXT,
+            x + s_.chip_padding, Baseline(rect, NOVA_FONT_BODY));
++    if (IsCloud(*column.block)) {
++      const double x_icon = x + column.chip_width - s_.chip_padding - 24;
++      const double y_icon = rect.MidY() - 7;
++      const auto color = column.block->focused ? NOVA_COLOR_BLACK : NOVA_COLOR_CLOUD_TEXT;
++      AddBox(boxes_, {x_icon, y_icon + 4, 12, 10}, 5, color);
++      AddBox(boxes_, {x_icon + 5, y_icon, 13, 14}, 6.5, color);
++      AddBox(boxes_, {x_icon + 11, y_icon + 4, 12, 10}, 5, color);
++      AddBox(boxes_, {x_icon + 4, y_icon + 8, 15, 6}, 3, color);
++    }
+     if (column.has_share) {
+       const Rect row = tier.R(x, s_.ChipHeight(), column.chip_width, s_.ShareHeight());
+       AddRun(column.share, NOVA_FONT_SHARE, NOVA_COLOR_SHARE,
+@@ -352,13 +370,22 @@
+       AddBranch(spine, bus, cell_x, rect.MidY());
+       // ↓/↑ 换上的那一项铺蓝色，和普通列表的高亮一样。
+       AddBox(boxes_, rect, 5,
+-             column.block->has_current && column.block->current == static_cast<int>(row) + 1 ? NOVA_COLOR_BLUE : NOVA_COLOR_ALT_FILL);
++             column.block->has_current && column.block->current == static_cast<int>(row) + 1 ? NOVA_COLOR_BLUE :
++             cell.cloud ? NOVA_COLOR_CLOUD : NOVA_COLOR_ALT_FILL);
+       AddHit(rect, NOVA_ACTION_PIN, column.first_label + static_cast<int>(row));
+       const double line = Baseline(rect, NOVA_FONT_BODY);
+       double cursor = cell_x + kAltPadding;
+-      AddRun(cell.label, NOVA_FONT_LABEL, NOVA_COLOR_DIM, cursor, line);
++      AddRun(cell.label, NOVA_FONT_LABEL, cell.cloud ? NOVA_COLOR_CLOUD_TEXT : NOVA_COLOR_DIM, cursor, line);
+       cursor += std::ceil(cell.label_width) + kLabelGap;
+-      AddRun(cell.text, NOVA_FONT_BODY, NOVA_COLOR_PRIMARY, cursor, line);
++      AddRun(cell.text, NOVA_FONT_BODY, cell.cloud ? NOVA_COLOR_CLOUD_TEXT : NOVA_COLOR_PRIMARY, cursor, line);
++      if (cell.cloud) {
++        const double x_icon = cursor + std::ceil(cell.text_width) + 4;
++        const double y_icon = rect.MidY() - 7;
++        AddBox(boxes_, {x_icon, y_icon + 4, 12, 10}, 5, NOVA_COLOR_CLOUD_TEXT);
++        AddBox(boxes_, {x_icon + 5, y_icon, 13, 14}, 6.5, NOVA_COLOR_CLOUD_TEXT);
++        AddBox(boxes_, {x_icon + 11, y_icon + 4, 12, 10}, 5, NOVA_COLOR_CLOUD_TEXT);
++        AddBox(boxes_, {x_icon + 4, y_icon + 8, 15, 6}, 3, NOVA_COLOR_CLOUD_TEXT);
++      }
+       if (cell.has_share) {
+         const Rect share_rect = tier.R(cell_x, distance + s_.AltHeight(), width, s_.ShareHeight());
+         AddRun(cell.share, NOVA_FONT_SHARE, NOVA_COLOR_SHARE,
+--- a/src/theme.cc
++++ b/src/theme.cc
+@@ -51,6 +51,8 @@
+     {{"colors/blue", "颜色", "普通词块", "", NOVA_THEME_COLOR, 0, 0, 0, nullptr}, NOVA_COLOR_BLUE},
+     {{"colors/purple", "颜色", "改过的词", "Nova 结合上下文改过的词", NOVA_THEME_COLOR, 0, 0, 0, nullptr},
+      NOVA_COLOR_PURPLE},
++    {{"colors/cloud", "颜色", "云修正词", "等待采用的云联想词", NOVA_THEME_COLOR, 0, 0, 0, nullptr}, NOVA_COLOR_CLOUD},
++    {{"colors/cloud_text", "颜色", "云修正文字", "", NOVA_THEME_COLOR, 0, 0, 0, nullptr}, NOVA_COLOR_CLOUD_TEXT},
+     {{"colors/orange", "颜色", "拿不准的词", "多在打错键时出现", NOVA_THEME_COLOR, 0, 0, 0, nullptr}, NOVA_COLOR_ORANGE},
+     {{"colors/green", "颜色", "选过的词", "", NOVA_THEME_COLOR, 0, 0, 0, nullptr}, NOVA_COLOR_GREEN},
+     {{"colors/chip_text", "颜色", "词块上的字", "", NOVA_THEME_COLOR, 0, 0, 0, nullptr}, NOVA_COLOR_CHIP_TEXT},
+@@ -428,6 +430,7 @@
+   };
+   for (NovaUIColor chip : {NOVA_COLOR_BLUE, NOVA_COLOR_PURPLE, NOVA_COLOR_ORANGE, NOVA_COLOR_GREEN})
+     contrast(NOVA_COLOR_CHIP_TEXT, chip, 3);
++  contrast(NOVA_COLOR_CLOUD_TEXT, NOVA_COLOR_CLOUD, 4.5);
+   contrast(NOVA_COLOR_BLACK, NOVA_COLOR_FOCUS, 4.5);
+   contrast(NOVA_COLOR_PRIMARY, NOVA_COLOR_ALT_FILL, 4.5);
+   contrast(NOVA_COLOR_PRIMARY, NOVA_COLOR_CARD, 4.5);
+--- a/src/rime_glue.cc
++++ b/src/rime_glue.cc
+@@ -55,6 +55,11 @@
+ }
+ 
+ int nova_ui_rime_pin_alternative(void* api, uintptr_t session, int label) {
++  if (label < 1) return 0;
++  if (label > 9) {
++    A(api)->set_property(session, "nova_pick", std::to_string(label).c_str());
++    return A(api)->process_key(session, kKeyF20, 0) ? 1 : 0;
++  }
+   return A(api)->process_key(session, 0x30 + label, 0) ? 1 : 0;
+ }
+ 

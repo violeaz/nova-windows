@@ -1,9 +1,11 @@
 #include "stdafx.h"
+#include <initguid.h>
 #include "WeaselTSF.h"
 #include "CandidateList.h"
 #include "ResponseParser.h"
 
 STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
+  _inEditSession = true;
   // get commit string from server
   std::wstring commit;
   weasel::Config config;
@@ -12,6 +14,12 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
                                 &_cand->style());
 
   bool ok = m_client.GetResponseData(std::ref(parser));
+  _keyResponsePending = false;
+
+  // Consume the original key response before sending another IPC request;
+  // otherwise a permission notification could overwrite a pending commit.
+  if (ok)
+    _UpdateCloudInputScope(ec);
 
   _UpdateLanguageBar(_status);
 
@@ -22,6 +30,7 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
     _hasPendingUI = true;
   }
   if (ok) {
+    _cand->SetCandidateData(*context);
     _inlinePreedit = config.inline_preedit;
     compositionEnded = false;
     if (!commit.empty()) {
@@ -67,5 +76,39 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
     _UpdateUI(*context, _status);
   }
 
+  _inEditSession = false;
+  if (_cloudRefreshPending && _cloudNotifyWindow)
+    PostMessageW(_cloudNotifyWindow, WM_NOVA_CLOUD_RESULT, 0, 0);
   return TRUE;
+}
+
+void WeaselTSF::_ResetCloudInputScope() {
+  _cloudRefreshPending = false;
+  _cloudContext.Release();
+  _cloudWindow = nullptr;
+  _cloudScope = nova::CloudInputScope::Pending;
+}
+
+void WeaselTSF::_UpdateCloudInputScope(TfEditCookie cookie) {
+  if (!_cloudContext || _cloudContext != _pEditSessionContext ||
+      _cloudWindow != GetFocus())
+    return;
+  com_ptr<ITfDocumentMgr> document;
+  com_ptr<ITfContext> focused;
+  if (FAILED(_pThreadMgr->GetFocus(&document)) || !document ||
+      FAILED(document->GetTop(&focused)) || focused != _cloudContext)
+    return;  // A delayed edit session must not enable another field.
+  DWORD cloud = 0, size = sizeof(cloud);
+  if (RegGetValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, L"NovaCloudPinyin",
+                  RRF_RT_REG_DWORD, nullptr, &cloud, &size) != ERROR_SUCCESS || !cloud)
+    return;
+  const auto scope = nova::IsPasswordEdit(GetFocus())
+                         ? nova::CloudInputScope::Private
+                         : nova::ReadCloudInputScope(_cloudContext.p, cookie);
+  if (scope != _cloudScope) {
+    // The server refreshes the existing composition immediately, so the last
+    // typed syllable can query the cloud without waiting for another key.
+    if (m_client.NovaAction(weasel::NOVA_ACT_CLOUD_SCOPE, static_cast<int>(scope)))
+      _cloudScope = scope;
+  }
 }

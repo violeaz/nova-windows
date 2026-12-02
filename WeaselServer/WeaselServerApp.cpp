@@ -107,6 +107,10 @@ void WeaselServerApp::SetupMenuHandlers() {
     m_handler->NovaOptionsChanged();
     return true;
   });
+  m_server.AddMenuHandler(ID_NOVA_MODEL_RELOAD, [this] {
+    m_handler->NovaModelChanged();
+    return true;
+  });
   m_server.AddMenuHandler(ID_NOVA_HELP,
                           std::bind(open, (dir / L"data" / L"help.html").wstring()));
 }

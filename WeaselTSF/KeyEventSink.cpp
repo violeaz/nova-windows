@@ -3,12 +3,16 @@
 #include "WeaselTSF.h"
 #include <KeyEvent.h>
 #include "CandidateList.h"
+#include "EditSession.h"
+#include <NovaOptions.h>
+#include <NovaCloudInputScope.h>
 
 static weasel::KeyEvent prevKeyEvent;
 static BOOL prevfEaten = FALSE;
 static int keyCountToSimulate = 0;
 
-void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
+void WeaselTSF::_ProcessKeyEvent(ITfContext* context, WPARAM wParam,
+                                LPARAM lParam, BOOL* pfEaten) {
   // when _IsKeyboardDisabled don't eat the key,
   // when keyboard closable and keyboard closed, don't eat the key
   if ((_isToOpenClose && !_IsKeyboardOpen()) || _IsKeyboardDisabled()) {
@@ -34,8 +38,20 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
       else if (ke.keycode == ibus::Down)
         ke.keycode = ibus::Up;
     }
-    if (!keyCountToSimulate)
+    if (!keyCountToSimulate) {
+      // DoEditSession checks the scope using the edit cookie granted by the
+      // application. Key-up must not revoke that result just because a new
+      // synchronous lock cannot be obtained.
+      if (_cloudContext != context || _cloudWindow != GetFocus()) {
+        _cloudContext = context;
+        _cloudWindow = GetFocus();
+        _cloudScope = nova::CloudInputScope::Pending;
+      }
+      if (_cloudScope == nova::CloudInputScope::Allowed &&
+          !nova::IsPasswordEdit(GetFocus()))
+        ke.mask |= weasel::kCloudPinyinAllowed;
       *pfEaten = (BOOL)m_client.ProcessKeyEvent(ke);
+    }
 
     if (ke.keycode == ibus::Caps_Lock) {
       if (prevKeyEvent.keycode == ibus::Caps_Lock && prevfEaten == TRUE &&
@@ -63,6 +79,7 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
 }
 
 STDMETHODIMP WeaselTSF::OnSetFocus(BOOL fForeground) {
+  _ResetCloudInputScope();
   if (fForeground)
     m_client.FocusIn();
   else {
@@ -92,7 +109,7 @@ STDMETHODIMP WeaselTSF::OnTestKeyDown(ITfContext* pContext,
     *pfEaten = TRUE;
     return S_OK;
   }
-  _ProcessKeyEvent(wParam, lParam, pfEaten);
+  _ProcessKeyEvent(pContext, wParam, lParam, pfEaten);
   _UpdateComposition(pContext);
   if (*pfEaten)
     _fTestKeyDownPending = TRUE;
@@ -108,7 +125,7 @@ STDMETHODIMP WeaselTSF::OnKeyDown(ITfContext* pContext,
     _fTestKeyDownPending = FALSE;
     *pfEaten = TRUE;
   } else {
-    _ProcessKeyEvent(wParam, lParam, pfEaten);
+    _ProcessKeyEvent(pContext, wParam, lParam, pfEaten);
     _UpdateComposition(pContext);
   }
   return S_OK;
@@ -123,7 +140,7 @@ STDMETHODIMP WeaselTSF::OnTestKeyUp(ITfContext* pContext,
     *pfEaten = TRUE;
     return S_OK;
   }
-  _ProcessKeyEvent(wParam, lParam, pfEaten);
+  _ProcessKeyEvent(pContext, wParam, lParam, pfEaten);
   _UpdateComposition(pContext);
   if (*pfEaten)
     _fTestKeyUpPending = TRUE;
@@ -139,7 +156,7 @@ STDMETHODIMP WeaselTSF::OnKeyUp(ITfContext* pContext,
     _fTestKeyUpPending = FALSE;
     *pfEaten = TRUE;
   } else {
-    _ProcessKeyEvent(wParam, lParam, pfEaten);
+    _ProcessKeyEvent(pContext, wParam, lParam, pfEaten);
     if (!_async_edit)
       _UpdateComposition(pContext);
   }

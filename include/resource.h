@@ -43,6 +43,11 @@
 #define ID_NOVA_FUZZY_RL                40035
 #define ID_NOVA_ENGLISH                 40036
 #define ID_NOVA_EXPORT_LOGS             40037
+#define ID_NOVA_CLOUD_PINYIN            40038
+#define ID_NOVA_MODEL_RELOAD            40039
+#define ID_NOVA_SHUANGPIN_PARTIAL        40040
+#define ID_NOVA_NEIGHBOR_CORRECTION      40041
+#define ID_NOVA_TRANSPOSE_CORRECTION     40042
 #define ID_NOVA_OPTIONS_CHANGED         40028
 
 // Next default values for new objects

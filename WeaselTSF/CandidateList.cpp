@@ -58,11 +58,9 @@ STDMETHODIMP_(ULONG) CCandidateList::Release(void) {
 }
 
 STDMETHODIMP CCandidateList::GetDescription(BSTR* pbstr) {
-  static auto str = SysAllocString(L"Candidate List");
-  if (pbstr) {
-    *pbstr = str;
-  }
-  return S_OK;
+  if (!pbstr) return E_INVALIDARG;
+  *pbstr = SysAllocString(L"Nova Candidate List");
+  return *pbstr ? S_OK : E_OUTOFMEMORY;
 }
 
 STDMETHODIMP CCandidateList::GetGUID(GUID* pguid) {
@@ -109,23 +107,23 @@ STDMETHODIMP CCandidateList::GetDocumentMgr(ITfDocumentMgr** ppdim) {
 }
 
 STDMETHODIMP CCandidateList::GetCount(UINT* pCandidateCount) {
-  *pCandidateCount = static_cast<UINT>(_ui->ctx().cinfo.candies.size());
+  *pCandidateCount = static_cast<UINT>(_candidateContext.cinfo.candies.size());
   return S_OK;
 }
 
 STDMETHODIMP CCandidateList::GetSelection(UINT* pSelectedCandidateIndex) {
-  *pSelectedCandidateIndex = _ui->ctx().cinfo.highlighted;
+  *pSelectedCandidateIndex = _candidateContext.cinfo.highlighted;
   return S_OK;
 }
 
 STDMETHODIMP CCandidateList::GetString(UINT uIndex, BSTR* pbstr) {
   *pbstr = nullptr;
-  auto& cinfo = _ui->ctx().cinfo;
+  auto& cinfo = _candidateContext.cinfo;
   if (uIndex >= cinfo.candies.size())
     return E_INVALIDARG;
 
   auto& str = cinfo.candies[uIndex].str;
-  *pbstr = SysAllocStringLen(str.c_str(), static_cast<UINT>(str.size()) + 1);
+  *pbstr = SysAllocStringLen(str.c_str(), static_cast<UINT>(str.size()));
 
   return S_OK;
 }
@@ -157,12 +155,15 @@ STDMETHODIMP CCandidateList::GetCurrentPage(UINT* puPage) {
 }
 
 STDMETHODIMP CCandidateList::SetSelection(UINT nIndex) {
-  _ui->ctx().cinfo.highlighted = nIndex;
+  if (nIndex >= _candidateContext.cinfo.candies.size()) return E_INVALIDARG;
+  _candidateContext.cinfo.highlighted = nIndex;
   return S_OK;
 }
 
 STDMETHODIMP CCandidateList::Finalize(void) {
-  Destroy();
+  size_t selection = _candidateContext.cinfo.highlighted;
+  if (selection >= _candidateContext.cinfo.candies.size()) return E_FAIL;
+  _tsf->HandleUICallback(&selection, nullptr, nullptr, nullptr);
   return S_OK;
 }
 
@@ -200,6 +201,7 @@ STDMETHODIMP CCandidateList::FinalizeExactCompositionString() {
 }
 
 void CCandidateList::UpdateUI(const Context& ctx, const Status& status) {
+  SetCandidateData(ctx);
   if (_ui->style().inline_preedit) {
     _ui->style().client_caps |= weasel::INLINE_PREEDIT_CAPABLE;
   } else {
@@ -254,8 +256,8 @@ HWND CCandidateList::_GetActiveWnd() {
   // Reset current context
   _pContextDocument = nullptr;
 
-  if (pThreadMgr != nullptr && SUCCEEDED(pThreadMgr->GetFocus(&pDocumentMgr)) &&
-      SUCCEEDED(pDocumentMgr->GetTop(&pContext)) &&
+  if (pThreadMgr != nullptr && SUCCEEDED(pThreadMgr->GetFocus(&pDocumentMgr)) && pDocumentMgr &&
+      SUCCEEDED(pDocumentMgr->GetTop(&pContext)) && pContext &&
       SUCCEEDED(pContext->GetActiveView(&pContextView))) {
     // Set current context
     _pContextDocument = pContext;
@@ -311,6 +313,7 @@ void CCandidateList::StartUI() {
     _ui->novaCallback() = [this](int kind, int value) {
       _tsf->HandleNovaAction(kind, value);
     };
+  _pbShow = TRUE;
   hr = pUIElementMgr->BeginUIElement(this, &_pbShow, &uiid);
   if (FAILED(hr)) {
     nova_diag::LogIfChanged("tsf.BeginUIElement",

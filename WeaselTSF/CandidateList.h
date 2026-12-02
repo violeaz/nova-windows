@@ -46,6 +46,8 @@ class CCandidateList : public ITfIntegratableCandidateListUIElement,
   STDMETHODIMP ShowCandidateNumbers(_Out_ BOOL* pIsShow);
   STDMETHODIMP FinalizeExactCompositionString();
 
+  void SetCandidateData(const weasel::Context& ctx) { _candidateContext = ctx; }
+
   /* Update */
   void UpdateUI(const weasel::Context& ctx, const weasel::Status& status);
   void UpdateStyle(const weasel::UIStyle& sty);
@@ -80,7 +82,8 @@ class CCandidateList : public ITfIntegratableCandidateListUIElement,
   std::unique_ptr<weasel::UI> _ui;
   DWORD _cRef;
   com_ptr<WeaselTSF> _tsf;
-  DWORD uiid;
+  DWORD uiid = 0;
+  weasel::Context _candidateContext;
   TfIntegratableCandidateListSelectionStyle _selectionStyle =
       STYLE_ACTIVE_SELECTION;
 

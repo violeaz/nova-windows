@@ -15,6 +15,9 @@ struct KeyInfo {
 };
 
 namespace weasel {
+// Private IPC bit, stripped by NovaServer before handing the event to Rime.
+inline constexpr UINT kCloudPinyinAllowed = 1 << 15;
+
 struct KeyEvent {
   UINT keycode : 16;
   UINT mask : 16;

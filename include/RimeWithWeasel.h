@@ -7,6 +7,11 @@
 #include <atomic>
 
 #include <rime_api.h>
+#include <NovaModelApi.h>
+
+namespace nova {
+class CloudPinyin;
+}
 
 struct CaseInsensitiveCompare {
   bool operator()(const std::string& str1, const std::string& str2) const {
@@ -31,6 +36,11 @@ struct SessionStatus {
   RimeStatus status;
   bool __synced;
   RimeSessionId session_id;
+  bool cloud_allowed = false;
+  HWND notification_window = nullptr;
+  int cloud_scope = 5;  // awaiting the TSF edit-session scope check
+  ULONGLONG suggestion_due = 0;
+  std::string suggestion_input;
 };
 typedef std::map<DWORD, SessionStatus> SessionStatusMap;
 typedef DWORD WeaselSessionId;
@@ -66,6 +76,8 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
                           EatLine eat);
   virtual void FocusIn(DWORD param, WeaselSessionId ipc_id);
   virtual void FocusOut(DWORD param, WeaselSessionId ipc_id);
+  void PollBackgroundTasks() override;
+  void NovaModelChanged() { m_nova_model_dirty = true; }
   virtual void UpdateInputPosition(RECT const& rc, WeaselSessionId ipc_id);
   virtual void StartMaintenance();
   virtual void EndMaintenance();
@@ -134,6 +146,16 @@ class RimeWithWeaselHandler : public weasel::RequestHandler {
   bool m_current_dark_mode;
   bool m_global_ascii_mode;
   std::atomic<bool> m_nova_dirty{false};
+  std::atomic<bool> m_nova_model_dirty{true};
+  nova::ModelStatus m_nova_model_status = nova::ModelStatus::Unavailable;
+  void _PollNovaModel();
+  void _PollCloudPinyin();
+  void _PollSuggestions();
+  void _ScheduleSuggestions(SessionStatus& session);
+  DWORD m_suggestion_delay_ms = 0;
+  bool m_automatic_suggestions = true;
+  bool _ApplyPendingNovaOptions();
+  std::unique_ptr<nova::CloudPinyin> m_cloud_pinyin;
   void _ApplyNovaOptions(RimeSessionId session_id);
   // 全拼输入中左 Shift 切英文：先上屏用户实际打的字母（git 不是 yit），和 macOS 的
   // SquirrelInputController 一致。按下时刻为 0 表示这次左 Shift 没被 Nova 接管。

@@ -180,6 +180,17 @@ int ServerImpl::Stop() {
 }
 
 static std::mutex g_api_mutex;
+static constexpr UINT_PTR kBackgroundTimer = 1;
+
+LRESULT ServerImpl::OnTimer(UINT, WPARAM id, LPARAM, BOOL& handled) {
+  handled = id == kBackgroundTimer;
+  if (handled && m_pRequestHandler) {
+    std::unique_lock lock(g_api_mutex, std::try_to_lock);
+    if (lock.owns_lock())
+      m_pRequestHandler->PollBackgroundTasks();
+  }
+  return 0;
+}
 
 int ServerImpl::Run() {
   // This workaround causes a VC internal error:
@@ -197,7 +208,9 @@ int ServerImpl::Run() {
 
   CMessageLoop theLoop;
   _Module.AddMessageLoop(&theLoop);
+  SetTimer(kBackgroundTimer, 50);
   int nRet = theLoop.Run();
+  KillTimer(kBackgroundTimer);
   _Module.RemoveMessageLoop();
   return nRet;
 }
@@ -383,8 +396,8 @@ DWORD ServerImpl::OnNovaAction(WEASEL_IPC_COMMAND uMsg,
       *channel << msg;
       return true;
     };
-    m_pRequestHandler->NovaAction((int)(wParam >> 24), (int)(wParam & 0xffffff),
-                                  lParam, eat);
+    return m_pRequestHandler->NovaAction((int)(wParam >> 24), (int)(wParam & 0xffffff),
+                                         lParam, eat);
   }
   return 0;
 }
