@@ -23,6 +23,7 @@
 - [定制](#定制)
 - [测试结果](#测试结果)
 - [从源码构建](#从源码构建)
+- [交流群](#交流群)
 - [限制](#限制)
 - [致谢](#致谢)
 
@@ -299,6 +300,12 @@ NOVA_VERSION=1.0.0 NOVA_WIN_HOST=<Windows 机器地址> nova/package.sh
 ```
 
 安装器脚本是 `output/nova.nsi`。小狼毫原来的 `output/install.nsi` 保持原样，Nova 不用它。
+
+## 交流群
+
+QQ 群「星语输入法交流群1」，群号 **1130358110**。用法交流、方案和插件分享都可以在群里聊；bug 和功能建议请提到 issues，方便跟进。
+
+<img src="https://raw.githubusercontent.com/nova-ime/.github/main/profile/qq-group.png" width="220" alt="星语输入法交流群1 二维码，群号 1130358110">
 
 ## 反馈问题
 
