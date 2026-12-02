@@ -14,18 +14,21 @@ local function syllable(tables,name,pair) return tables.sp[name][pair] end
 local function pair_kind(code) return code:sub(-1)=="V" and "j" or "s" end
 function M.parts(raw, name, tables)
     if #raw > 100 or not raw:match("^[a-z;]+$") then return end
-    local paths, saw_acronym = { [#raw + 1] = { score = 0 } }, false
+    local paths = { [#raw + 1] = { score = 0, initials = 0, english = false } }
     for i = #raw, 1, -1 do
         local tail = paths[i + 2]
         local pair = syllable(tables, name, raw:sub(i, i + 1))
         if pair and tail then
-            paths[i] = { code = tables.code[pair], score = tail.score, next = i + 2 }
+            paths[i] = { code = tables.code[pair], score = tail.score,
+                initials = tail.initials, english = tail.english, next = i + 2 }
         end
         -- Keep abbreviated Chinese around an English word readable as well.
         -- This uses the same initial fallback as the double-pinyin converter.
         local initial=tables.sp_first[name][raw:sub(i,i)]
         if not pair and initial and paths[i+1] then
-            paths[i]={code=initial.."V",score=paths[i+1].score-0.5,next=i+1}
+            tail=paths[i+1]
+            paths[i]={code=initial.."V",score=tail.score-0.5,
+                initials=tail.initials+1,english=tail.english,next=i+1}
         end
         for size = math.min(32,#raw-i+1), 2, -1 do
             local part = raw:sub(i, i + size - 1)
@@ -33,13 +36,17 @@ function M.parts(raw, name, tables)
                 or not syllable(tables,name,part:sub(3,4)))
             local word = (part ~= "ui" or #raw == 2) and (acronyms[part] or remembered.get(part) or spelling.embedded(part,invalid_pair))
             tail = paths[i + size]
-            if word and tail and (not paths[i] or tail.score + size - 1 > paths[i].score) then
-                paths[i] = { word = word, score = tail.score + size - 1, next = i + size }
-                saw_acronym = true
+            -- Prefer complete syllable boundaries before rewarding an English
+            -- match. An acronym must not consume half a valid Chinese syllable
+            -- and leave an extra initial solely to obtain a longer Latin match.
+            if word and tail and (not paths[i] or tail.initials < paths[i].initials
+                or (tail.initials == paths[i].initials and tail.score + size - 1 > paths[i].score)) then
+                paths[i] = { word = word, score = tail.score + size - 1,
+                    initials = tail.initials, english = true, next = i + size }
             end
         end
     end
-    if not saw_acronym or not paths[1] or paths[1].score == 0 then return end
+    if not paths[1] or not paths[1].english then return end
     local parts, pos = {}, 1
     while pos <= #raw do
         local part, previous = paths[pos], parts[#parts]
