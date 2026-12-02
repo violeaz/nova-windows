@@ -231,6 +231,7 @@ local function request(ctx, blocks, readings, local_text)
 end
 
 local function func(key,env)
+    require("nova_windows_acronyms").prepare(key,env.engine.context)
     if key.keycode~=response_key or key:release() then return 2 end
     -- Refresh the real tree so numbers and mouse hit targets use the same data.
     env.engine.context:refresh_non_confirmed_composition()

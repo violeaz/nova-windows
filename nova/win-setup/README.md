@@ -97,3 +97,5 @@ Windows 扩展位于 `nova/lua/nova_windows*.lua`，`nova_windows_typos.lua` 负
 
 
 混合输入优先保持完整音节边界。可用 `lua test/nova_mixed_boundaries.lua` 检查分词边界。
+
+英文原词使用回车提交满三次后保留拼写。`test/nova_literal_words.py` 随输入回归验证学习门槛、词块边界、数字、隐私限制和重启召回，使用独立的合成词库。

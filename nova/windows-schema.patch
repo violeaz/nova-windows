@@ -71,7 +71,7 @@
      if not ctx:is_composing() then return 2 end
      -- 光标移动、换焦点块、伸缩用哪组键由设置决定。class 是这个键所在的那组键（分没分给动作都有）。
      local action, step, class = hotkeys.action(key, ctx)
-@@ -850,7 +871,7 @@
+@@ -850,13 +871,17 @@
      -- 直接交给 Rime 的 express_editor 会提交 yit；用户要的是 git。
      -- 别家双拼（小鹤、微软、搜狗）也一样换成了自然码：小鹤 will 在引擎里是 widl（nova-macos#9）。
      -- 没有候选时空格也走这里，不然 Rime 把引擎里的输入当原文上屏。
@@ -80,7 +80,17 @@
          local seg = ctx.composition:back()
          local raw = ctx:get_property("nova_qp_raw") or ""
          local empty = seg and seg.menu:prepare(1) == 0
-@@ -882,7 +903,7 @@
+         if seg and seg.selected_index == 0 and not list_open(ctx) and raw ~= "" and raw ~= ctx.input
+             and (code == RETURN or empty) then
+             env.engine:commit_text(raw)
++            if code == RETURN then
++                local ok,err=pcall(require("nova_windows_acronyms").record_literal,ctx,raw)
++                if not ok then log.error("nova_windows_acronyms: "..tostring(err)) end
++            end
+             ctx:clear()
+             return 1
+         end
+@@ -882,7 +907,7 @@
      if action == "syllable" then move_syllable(ctx, step) return 1 end
      if code == HOME then set_cursor(ctx, 0, true) ctx:refresh_non_confirmed_composition() return 1 end
      if code == END then set_cursor(ctx, #ctx.input, false) ctx:refresh_non_confirmed_composition() return 1 end
@@ -89,7 +99,7 @@
      -- , . 分给了伸缩时不再翻页（-/= 照常翻）。
      local page_key = code == PAGE_UP or code == PAGE_DOWN or ((code == COMMA or code == PERIOD) and action ~= "resize")
      if focused and page_key then
-@@ -899,7 +920,7 @@
+@@ -899,7 +924,7 @@
          ctx:set_property("nova_list", open and "" or ctx.input)
          return 1
      end
@@ -98,7 +108,7 @@
      local is_cycle = focused and (code == UP or code == DOWN)
      local is_resize = focused and action == "resize"
      local is_focus = action == "focus"
-@@ -950,7 +971,7 @@
+@@ -950,7 +975,7 @@
          return 1
      end
      if is_digit then
@@ -107,7 +117,7 @@
          -- ; 没有可选的备选时照常是标点。
          if not alt and code == SEMICOLON then return 2 end
          -- 没有这个编号时吞掉，否则选中的是面板上看不到的候选。
-@@ -963,4 +984,4 @@
+@@ -963,4 +988,4 @@
      return 1
  end
  
@@ -366,7 +376,7 @@
          else
              local ch = text:sub(i, i)
              out[#out + 1] = { raw = ch, code = ch == ";" and "" or ch, kind = "g" }
-@@ -475,19 +488,39 @@
+@@ -475,19 +488,58 @@
  end
  
  -- 一段原始字母（可能夹着大写和 '）切成单元。prev、after_abbr、at_start 同上。
@@ -376,24 +386,43 @@
      local out, pos = {}, 1
      while pos <= #raw do
          local run = raw:match(sp and "^[%l;]+" or "^%l+", pos)
++        local mixed
++        if sp and sp_english then
++            local literal=raw:match("^[%a%d;]+",pos)
++            mixed=literal and require("nova_windows_mixed").parts(literal,layout,T)
++            if mixed then run=literal end
++        end
          if run then
 -            local units = sp and sp_segment(run, layout)
 +            local units = sp and sp_segment(run, layout, sp_partial)
                  or segment(run, prev, after_abbr, fuzzy, partial, at_start and pos == 1)
 +            -- Keep English edges as real token boundaries. In particular the
 +            -- final k in fork must not consume the y in the following yige.
-+            local mixed = sp and sp_english and require("nova_windows_mixed").parts(run,layout,T)
 +            if mixed then
 +                units={}
 +                for _,part in ipairs(mixed) do
-+                    local list=part.units or sp_segment(run:sub(part.start+1,part.stop),layout,false)
-+                    for _,unit in ipairs(list) do
-+                        if part.word then
-+                            if #unit.code==1 then unit.code=unit.code..WILDCARD end
-+                            unit.kind="e"
++                    local list=part.units
++                    if not list then
++                        list={}
++                        local text=run:sub(part.start+1,part.stop)
++                        local at=1
++                        while at<=#text do
++                            local letters=text:match("^[%a;]+",at)
++                            if letters then
++                                for _,unit in ipairs(sp_segment(letters:lower(),layout,false)) do
++                                    unit.raw=text:sub(at,at+#unit.raw-1)
++                                    at=at+#unit.raw
++                                    if #unit.code==1 then unit.code=unit.code..WILDCARD end
++                                    unit.kind="e"
++                                    list[#list+1]=unit
++                                end
++                            else
++                                list[#list+1]={raw=text:sub(at,at),code="nV",kind=part.number and "n" or "e"}
++                                at=at+1
++                            end
 +                        end
-+                        units[#units+1]=unit
 +                    end
++                    for _,unit in ipairs(list) do units[#units+1]=unit end
 +                end
 +            end
              for _, unit in ipairs(units) do out[#out + 1] = unit end
@@ -409,7 +438,7 @@
              pos = pos + 1
          end
          local last = out[#out]
-@@ -809,6 +842,9 @@
+@@ -809,6 +861,9 @@
      local lo, hi
      if at_end then lo, hi = math.max(1, #units - WINDOW + 1), #units
      else lo, hi = math.max(1, j - 1), math.min(#units, j + 2) end
@@ -419,7 +448,7 @@
      local start = lo <= #units and sp[lo][1] or at
      local window = concat(units, "raw", lo, hi)
      window = window:sub(1, at - start) .. text .. window:sub(at - start + removed + 1)
-@@ -820,7 +856,7 @@
+@@ -820,7 +875,7 @@
      end
      local new = {}
      for i = 1, lo - 1 do new[#new + 1] = units[i] end
@@ -428,7 +457,7 @@
      for i = hi + 1, #units do new[#new + 1] = units[i] end
      -- 光标留在改动处的拼音位置，可以在音节中间。
      apply(env, ctx, new, not at_end and at + #text or nil)
-@@ -881,6 +917,7 @@
+@@ -881,6 +936,7 @@
          env.fuzzy = nil
      end
      local code = key.keycode
@@ -436,7 +465,7 @@
      local lower = code >= 0x61 and code <= 0x7a
      local upper = code >= 0x41 and code <= 0x5a
      if not ctx:is_composing() then
-@@ -909,9 +946,25 @@
+@@ -909,9 +965,25 @@
          return 1
      end
      -- 微软、搜狗的 ing：跟在没打完的音节后面才是拼音。

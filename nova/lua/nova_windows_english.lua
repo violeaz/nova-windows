@@ -16,8 +16,8 @@ local function load()
                 if not body then body=line:match('^%.%.%.%s*$')~=nil
                 elseif line:sub(1,1)~='#' then
                     local text,code=line:match('^([^\t]+)\t([^\t]+)')
-                    if text and code:match('^[A-Za-z]+$')
-                        and text:gsub('[^A-Za-z]',''):lower()==code:lower() then
+                    if text and code:match('^[A-Za-z0-9]+$') and code:find('[A-Za-z]')
+                        and text:gsub('[^A-Za-z0-9]',''):lower()==code:lower() then
                         words[code:lower()]=text
                     end
                 end
@@ -31,14 +31,14 @@ local function load()
     words.fcitx='fcitx'
 end
 function M.get(raw) load();return words[raw:lower()] end
--- Four-letter words are also eligible if they cannot form two exact syllables
--- in the active layout (fork's rk, for example). Keep ambiguous make/time out.
+-- Short dictionary words require a broken syllable boundary. Alphanumeric
+-- words have an explicit boundary and retain the dictionary's original case.
 function M.embedded(raw, invalid_pair)
-    if #raw<5 and not (#raw==4 and invalid_pair) then return end
+    if #raw<5 and not (#raw>=3 and invalid_pair) and not raw:find('%d') then return end
     local word=M.get(raw)
     -- Do not consume the next Chinese initial as an acronym's plural suffix
     -- (API + svr must remain API + 虽然, rather than APIs + 转).
-    if #raw==4 and word~=raw then return end
+    if #raw==4 and not raw:find('%d') and word~=raw then return end
     return word
 end
 return M
