@@ -59,3 +59,6 @@ C:\nova\nova-windows\nova\win-setup\setup.bat
 共享方案修改保存在 `nova/windows-schema.patch`，UI 修改保存在 `nova-ui-windows.patch`，模型修改保存在 `nova-lm-windows.patch`。构建脚本对上游组件应用补丁，不能只替换打包目录里的 Lua。
 
 回归入口：`python test/nova_windows_input.py --package <暂存目录>`；输出命令验证词库重启持久化。`--model-review` 检查 CPU/GPU 重载与筛选；`--model-smoothness` 使用独立数据副本评估弱缩写候选。`test/nova_suggestion_delay.cpp`、`test/nova_layout.cpp`、`test/nova_input_scope.cpp` 分别验证计时、原版布局及输入范围隐私保护。所有测试使用独立配置，安装后的实际游戏/应用显示仍需实测。
+
+
+混合输入优先保持完整音节边界。可用 `lua test/nova_mixed_boundaries.lua` 检查分词边界。
