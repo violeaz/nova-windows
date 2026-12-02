@@ -28,6 +28,8 @@ C:\nova\nova-windows\nova\win-setup\setup.bat
 
 `NOVA_PROXY` 不需要代理就不设。可以重复运行，做完的步骤会跳过。最后一行是 `[setup] SETUP_OK` 就成了。
 
+需要在安装包中提供 GPU 推理时，在 Windows 构建机上安装带 `glslc` 和 SPIRV-Headers 的 [Vulkan SDK](https://vulkan.lunarg.com/sdk/home)，在当前终端设置 `VULKAN_SDK` 后运行 `setup.bat`。GPU 构建的 ggml DLL 会随安装包分发。使用者需要支持 Vulkan 的显卡驱动。
+
 它会做这些事，全部装在 `C:\nova` 下（`NOVA_ROOT` 可改）：
 
 - 下载 7zr、boost 1.84.0、librime 1.16.0 的预编译依赖，校验 sha256。
@@ -44,3 +46,16 @@ C:\nova\nova-windows\nova\win-setup\setup.bat
 
 - `.bat` 文件只能用 ASCII：cmd 按控制台代码页（中文系统是 GBK）解析批处理，UTF-8 的中文注释会被拆成命令执行。
 - 升级依赖：改 `versions.bat`，删掉 `C:\nova` 下对应的目录，重跑 `setup.bat`。
+
+
+## 本地定制版
+
+此 `nova` 分支基于上游 1.0.5.4，版本为 `1.0.5.4-custom-0.1`。云联想版独立位于 `nova-cloudpinyin` 分支。本分支没有云请求、引擎设置或云候选界面。
+
+保留双拼中英混输、单键字词、简拼、邻键/顺序纠错、候选自动显示与 0～5 秒延迟、小键盘数字编辑、缩写记忆、个人词库上下文分词、CPU/GPU 重载及游戏候选框和 IPC 超时修复。模型路径列表维持禁用的待办状态。
+
+`nova_windows_tree.lua` 提供共用词块解析；`nova_windows_events.lua` 处理本地候选刷新和提交后的缩写记忆。TSF 的输入框类型检查仅保护本地记忆，失败或私有输入框中不学习；候选计时器和通知不依赖它。
+
+共享方案修改保存在 `nova/windows-schema.patch`，UI 修改保存在 `nova-ui-windows.patch`，模型修改保存在 `nova-lm-windows.patch`。构建脚本对上游组件应用补丁，不能只替换打包目录里的 Lua。
+
+回归入口：`python test/nova_windows_input.py --package <暂存目录>`；输出命令验证词库重启持久化。`--model-review` 检查 CPU/GPU 重载与筛选；`--model-smoothness` 使用独立数据副本评估弱缩写候选。`test/nova_suggestion_delay.cpp`、`test/nova_layout.cpp`、`test/nova_input_scope.cpp` 分别验证计时、原版布局及输入范围隐私保护。所有测试使用独立配置，安装后的实际游戏/应用显示仍需实测。

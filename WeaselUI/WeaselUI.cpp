@@ -1,41 +1,50 @@
 #include "WeaselPanel.h"
+#include "NovaCompatPanel.h"
 #include <WeaselUI.h>
 
 namespace weasel {
 // ----------------------------------------------------------------------------
 class UIImpl {
  public:
-  WeaselPanel panel;
-  UIImpl(UI& ui) : panel(ui) {}
+  std::unique_ptr<WeaselPanel> native;
+  std::unique_ptr<NovaCompatPanel> software;
+  UIImpl(UI& ui, bool compat) {
+    if (compat) software = std::make_unique<NovaCompatPanel>(ui);
+    else native = std::make_unique<WeaselPanel>(ui);
+  }
+  template<class F> auto WithPanel(F fn) const -> decltype(fn(*native)) {
+    if (software) return fn(*software);
+    return fn(*native);
+  }
   ~UIImpl() {}
   bool IsShown() const {
-    return panel.IsWindow() && ::IsWindowVisible(panel.hwnd());
+    return WithPanel([](auto& p) { return p.IsWindow() && ::IsWindowVisible(p.hwnd()); });
   }
   void Refresh() {
-    if (!panel.IsWindow())
+    if (!WithPanel([&](auto& p) { return p.IsWindow(); }))
       return;
-    panel.Refresh();
+    WithPanel([&](auto& p) { return p.Refresh(); });
   }
   void RepositionPreview() {
-    if (panel.IsWindow())
-      panel.RepositionPreview();
+    if (WithPanel([&](auto& p) { return p.IsWindow(); }))
+      WithPanel([&](auto& p) { return p.RepositionPreview(); });
   }
   void Show() {
-    if (!panel.IsWindow())
+    if (!WithPanel([&](auto& p) { return p.IsWindow(); }))
       return;
-    panel.ShowWindow(SW_SHOWNA);
+    WithPanel([&](auto& p) { return p.ShowWindow(SW_SHOWNA); });
   }
   void Hide() {
-    if (!panel.IsWindow())
+    if (!WithPanel([&](auto& p) { return p.IsWindow(); }))
       return;
-    panel.ShowWindow(SW_HIDE);
+    WithPanel([&](auto& p) { return p.ShowWindow(SW_HIDE); });
   }
-  void ShowWithTimeout(size_t millisec) { panel.ShowWithTimeout(millisec); }
-  bool IsCountingDown() const { return panel.IsCountingDown(); }
+  void ShowWithTimeout(size_t millisec) { WithPanel([&](auto& p) { return p.ShowWithTimeout(millisec); }); }
+  bool IsCountingDown() const { return WithPanel([&](auto& p) { return p.IsCountingDown(); }); }
 };
 // ----------------------------------------------------------------------------
 BOOL UI::IsCountingDown() const {
-  return pimpl_ && pimpl_->panel.IsCountingDown();
+  return pimpl_ && pimpl_->WithPanel([&](auto& p) { return p.IsCountingDown(); });
 };
 
 UI::UI() : pimpl_(nullptr), in_server_(false) {}
@@ -48,8 +57,8 @@ BOOL UI::IsShown() const {
   return pimpl_ && pimpl_->IsShown();
 }
 void UI::UpdateInputPosition(RECT const& rc) {
-  if (pimpl_ && pimpl_->panel.IsWindow()) {
-    pimpl_->panel.MoveTo(rc);
+  if (pimpl_ && pimpl_->WithPanel([&](auto& p) { return p.IsWindow(); })) {
+    pimpl_->WithPanel([&](auto& p) { return p.MoveTo(rc); });
   }
 }
 void UI::Update(const Context& ctx, const Status& status) {
@@ -94,33 +103,33 @@ void UI::Hide() {
 }
 void UI::Destroy(bool full) {
   if (pimpl_) {
-    if (pimpl_->panel.IsWindow())
-      pimpl_->panel.DestroyWindow();
+    if (pimpl_->WithPanel([&](auto& p) { return p.IsWindow(); }))
+      pimpl_->WithPanel([&](auto& p) { return p.DestroyWindow(); });
     if (full) {
       // ensure window resources and shared devices are released
-      pimpl_->panel.ReleaseAllResources();
+      pimpl_->WithPanel([&](auto& p) { return p.ReleaseAllResources(); });
       pimpl_.reset();
     }
   }
 }
 bool UI::Create(HWND parent, bool preview_mode) {
   if (pimpl_) {
-    pimpl_->panel.SetPreviewMode(preview_mode);
-    pimpl_->panel.Create(parent, preview_mode);
+    pimpl_->WithPanel([&](auto& p) { return p.SetPreviewMode(preview_mode); });
+    pimpl_->WithPanel([&](auto& p) { return p.Create(parent, preview_mode); });
     return true;
   }
-  pimpl_ = std::make_unique<UIImpl>(*this);
+  pimpl_ = std::make_unique<UIImpl>(*this, !preview_mode && UseNovaCompatPanel());
   if (!pimpl_)
     return false;
-  return pimpl_->panel.Create(parent, preview_mode);
+  return pimpl_->WithPanel([&](auto& p) { return p.Create(parent, preview_mode); });
 }
 bool UI::GetIsReposition() {
-  return pimpl_ && pimpl_->panel.GetIsReposition();
+  return pimpl_ && pimpl_->WithPanel([&](auto& p) { return p.GetIsReposition(); });
 }
 
 HWND UI::hwnd() {
-  if (pimpl_ && pimpl_->panel.IsWindow())
-    return pimpl_->panel.hwnd();
+  if (pimpl_ && pimpl_->WithPanel([&](auto& p) { return p.IsWindow(); }))
+    return pimpl_->WithPanel([&](auto& p) { return p.hwnd(); });
   return nullptr;
 }
 }  // namespace weasel

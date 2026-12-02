@@ -1,9 +1,11 @@
 #include "stdafx.h"
+#include <initguid.h>
 #include "WeaselTSF.h"
 #include "CandidateList.h"
 #include "ResponseParser.h"
 
 STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
+  _inEditSession = true;
   // get commit string from server
   std::wstring commit;
   weasel::Config config;
@@ -12,6 +14,12 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
                                 &_cand->style());
 
   bool ok = m_client.GetResponseData(std::ref(parser));
+  _keyResponsePending = false;
+
+  // Consume the original key response before sending another IPC request;
+  // otherwise a permission notification could overwrite a pending commit.
+  if (ok)
+    _UpdateInputScope(ec);
 
   _UpdateLanguageBar(_status);
 
@@ -22,6 +30,7 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
     _hasPendingUI = true;
   }
   if (ok) {
+    _cand->SetCandidateData(*context);
     _inlinePreedit = config.inline_preedit;
     compositionEnded = false;
     if (!commit.empty()) {
@@ -67,5 +76,35 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
     _UpdateUI(*context, _status);
   }
 
+  _inEditSession = false;
+  if (_candidateRefreshPending && _candidateNotifyWindow)
+    PostMessageW(_candidateNotifyWindow, WM_NOVA_CANDIDATES_READY, 0, 0);
   return TRUE;
+}
+
+void WeaselTSF::_ResetInputScope() {
+  _candidateRefreshPending = false;
+  _candidateContext.Release();
+  _candidateWindow = nullptr;
+  _candidateScope = nova::InputScope::Pending;
+}
+
+void WeaselTSF::_UpdateInputScope(TfEditCookie cookie) {
+  if (!_candidateContext || _candidateContext != _pEditSessionContext ||
+      _candidateWindow != GetFocus())
+    return;
+  com_ptr<ITfDocumentMgr> document;
+  com_ptr<ITfContext> focused;
+  if (FAILED(_pThreadMgr->GetFocus(&document)) || !document ||
+      FAILED(document->GetTop(&focused)) || focused != _candidateContext)
+    return;  // A delayed edit session must not enable another field.
+  const auto scope = nova::IsPasswordEdit(GetFocus())
+                         ? nova::InputScope::Private
+                         : nova::ReadInputScope(_candidateContext.p, cookie);
+  if (scope != _candidateScope) {
+    // The server refreshes the existing composition immediately, so the last
+    // learning permission is available without waiting for another key.
+    if (m_client.NovaAction(weasel::NOVA_ACT_INPUT_SCOPE, static_cast<int>(scope)))
+      _candidateScope = scope;
+  }
 }

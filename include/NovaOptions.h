@@ -38,8 +38,11 @@ struct Toggle {
 inline const Toggle kToggles[] = {
     {ID_NOVA_FULL_SHAPE, "full_shape", L"NovaFullShape"},
     {ID_NOVA_ASCII_PUNCT, "ascii_punct", L"NovaAsciiPunct"},
-    // 中英混输：整串是一个英文词时出英文（lua/nova_english.lua）。默认开。
+    // 中英混输。默认开。
     {ID_NOVA_ENGLISH, "english", L"NovaEnglish", true},
+    {ID_NOVA_SHUANGPIN_PARTIAL, "shuangpin_partial", L"NovaShuangpinPartial"},
+    {ID_NOVA_NEIGHBOR_CORRECTION, "shuangpin_neighbor", L"NovaShuangpinNeighbor"},
+    {ID_NOVA_TRANSPOSE_CORRECTION, "shuangpin_transpose", L"NovaShuangpinTranspose"},
     // 全拼补全和模糊音只在全拼下生效，都默认关（没设过就是关）。和 Mac 版 NovaOptions.toggles 同名。
     {ID_NOVA_QUANPIN_PARTIAL, "quanpin_partial", L"NovaQuanpinPartial"},
     {ID_NOVA_FUZZY_ZCS, "fuzzy_zcs", L"NovaFuzzyZcs"},
@@ -48,6 +51,31 @@ inline const Toggle kToggles[] = {
     {ID_NOVA_FUZZY_FH, "fuzzy_fh", L"NovaFuzzyFh"},
     {ID_NOVA_FUZZY_RL, "fuzzy_rl", L"NovaFuzzyRl"},
 };
+
+// Additional Windows suggestions only; ordinary word candidates stay immediate.
+inline bool automatic_suggestions() {
+  DWORD value = 1, size = sizeof(value);
+  if (RegGetValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, L"NovaAutomaticSuggestions",
+                   RRF_RT_REG_DWORD, nullptr, &value, &size) != ERROR_SUCCESS)
+    return true;
+  return value != 0;
+}
+inline void set_automatic_suggestions(bool enabled) {
+  DWORD value = enabled ? 1 : 0;
+  RegSetKeyValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, L"NovaAutomaticSuggestions",
+                  REG_DWORD, &value, sizeof(value));
+}
+inline DWORD suggestion_delay_ms() {
+  DWORD value = 0, size = sizeof(value);
+  RegGetValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, L"NovaSuggestionDelayMs",
+               RRF_RT_REG_DWORD, nullptr, &value, &size);
+  return value > 5000 ? 5000 : value;
+}
+inline void set_suggestion_delay_ms(DWORD value) {
+  value = value > 5000 ? 5000 : value;
+  RegSetKeyValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, L"NovaSuggestionDelayMs",
+                  REG_DWORD, &value, sizeof(value));
+}
 
 // 没设过（或值不认识）就是自然码。
 inline std::wstring layout() {

@@ -16,7 +16,7 @@
 Unicode true
 
 !ifndef NOVA_VERSION
-!define NOVA_VERSION 1.0.3
+!define NOVA_VERSION 1.0.5.4-custom-0.1
 !endif
 
 !define NOVA_ROOT "$INSTDIR\nova-${NOVA_VERSION}"
@@ -33,7 +33,7 @@ InstallDir "$PROGRAMFILES64\Nova"
 
 ; VIProductVersion 必须是四段（x.x.x.x）；package.sh 按 NOVA_VERSION 补齐后传进来
 !ifndef NOVA_VI_VERSION
-!define NOVA_VI_VERSION "${NOVA_VERSION}.0"
+!define NOVA_VI_VERSION "1.0.5.4"
 !endif
 VIProductVersion "${NOVA_VI_VERSION}"
 VIAddVersionKey /LANG=2052 "CompanyName" "nova-ime"
@@ -56,7 +56,7 @@ Var RadioQuanpin
 Var OldRoot
 
 !define MUI_WELCOMEPAGE_TITLE "安装 Nova 星语 ${NOVA_VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "Nova 星语是整句输入法，用一个小型语言模型从整句上下文里挑字。$\r$\n$\r$\n安装需要约 300 MB 空间。Nova 星语和小狼毫互不影响，可以同时装。从旧版 Nova 升级时，学到的词和设置会自动带过来。"
+!define MUI_WELCOMEPAGE_TEXT "Nova 星语是整句输入法，用一个小型语言模型从整句上下文里挑字。$\r$\n$\r$\n安装需要约 400 MB 空间。Nova 星语和小狼毫互不影响，可以同时装。从旧版 Nova 升级时，学到的词和设置会自动带过来。"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "LICENSE.txt"
 Page custom LayoutPage LayoutLeave
@@ -247,6 +247,11 @@ Section "Nova"
 
   WriteRegStr HKLM "${WEASEL_KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${WEASEL_KEY}" "NovaLayout" "$Layout"
+  ClearErrors
+  ReadRegDWORD $0 HKCU "${WEASEL_KEY}" "NovaCloudPinyin"
+  ${If} ${Errors}
+    WriteRegDWORD HKCU "${WEASEL_KEY}" "NovaCloudPinyin" 0
+  ${EndIf}
   WriteRegStr HKCU "${WEASEL_KEY}\Updates" "CheckForUpdates" "0"
 
   StrCpy $INSTDIR "${NOVA_ROOT}"
@@ -262,6 +267,12 @@ Section "Nova"
   File "WeaselSetup.exe"
   File "WeaselLanguageProfile.ps1"
   File "rime.dll"
+  !if /FileExists "ggml-runtime\ggml-vulkan.dll"
+    File "ggml-runtime\ggml.dll"
+    File "ggml-runtime\ggml-base.dll"
+    File "ggml-runtime\ggml-cpu.dll"
+    File "ggml-runtime\ggml-vulkan.dll"
+  !endif
   File "rime_deployer.exe"  ; 设置窗口换辅助码时用它在本机编译词库
   Delete "$INSTDIR\WinSparkle.dll"  ; 1.0.2 起不再自动更新
 

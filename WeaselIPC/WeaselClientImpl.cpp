@@ -195,6 +195,7 @@ bool ClientImpl::_WriteClientInfo() {
   channel << L"action=session\n";
   channel << L"session.client_app=" << app_name.c_str() << L"\n";
   channel << L"session.client_type=" << (is_ime ? L"ime" : L"tsf") << L"\n";
+  channel << L"session.notification_window=" << std::to_wstring(reinterpret_cast<UINT_PTR>(notification_window)).c_str() << L"\n";
   channel << L".\n";
   return true;
 }
@@ -211,6 +212,10 @@ LRESULT ClientImpl::_SendMessage(WEASEL_IPC_COMMAND Msg,
 }
 
 Client::Client() : m_pImpl(new ClientImpl()) {}
+
+void Client::SetNotificationWindow(HWND window) {
+  m_pImpl->SetNotificationWindow(window);
+}
 
 Client::~Client() {
   if (m_pImpl)

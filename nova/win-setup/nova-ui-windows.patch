@@ -1,0 +1,31 @@
+--- a/src/model.cc
++++ b/src/model.cc
+@@ -154,12 +154,14 @@
+ 
+ // 绿：用户选过。紫：语法推翻了词频（多半是对的）。橙：解码器拿不准。见 nova_sentences.lua 的 measure_block。
+ NovaUIColor nova_ui_block_color(const NovaUIBlock* b) {
++  if (b->flags && std::strchr(b->flags, 'w')) return NOVA_COLOR_PURPLE;
+   if (b->pinned) return NOVA_COLOR_GREEN;
+   if (b->corrected) return NOVA_COLOR_PURPLE;
+   return b->uncertain ? NOVA_COLOR_ORANGE : NOVA_COLOR_BLUE;
+ }
+ 
+ const char* nova_ui_block_tone(const NovaUIBlock* b) {
++  if (b->flags && std::strchr(b->flags, 'w')) return "purple";
+   if (b->pinned) return "green";
+   if (b->corrected) return "purple";
+   return b->uncertain ? "orange" : "blue";
+--- a/src/rime_glue.cc
++++ b/src/rime_glue.cc
+@@ -55,6 +55,11 @@
+ }
+ 
+ int nova_ui_rime_pin_alternative(void* api, uintptr_t session, int label) {
++  if (label < 1) return 0;
++  if (label > 9) {
++    A(api)->set_property(session, "nova_pick", std::to_string(label).c_str());
++    return A(api)->process_key(session, kKeyF20, 0) ? 1 : 0;
++  }
+   return A(api)->process_key(session, 0x30 + label, 0) ? 1 : 0;
+ }
+ 

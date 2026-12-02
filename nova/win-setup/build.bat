@@ -14,13 +14,22 @@ set "BOOST_ROOT=%R%\deps\boost_%BOOST_VER%"
 set "LR=%R%\src\librime"
 set "W=%R%\nova-windows"
 set "M=%R%\nova-macos"
+set "GGML_PATH=%R:\=/%/ggml-install"
+set "GGML_SHARED=OFF"
+if exist "%R%\ggml-vulkan-install\bin\ggml-vulkan.dll" (
+  set "GGML_PATH=%R:\=/%/ggml-vulkan-install"
+  set "GGML_SHARED=ON"
+)
 call :find_vs || exit /b 1
 
 echo [build] == rime.dll
 if not exist "%LR%\plugins\nova-lm" mkdir "%LR%\plugins\nova-lm"
 copy /y "%M%\nova-lm\nova_lm.cc" "%LR%\plugins\nova-lm\" >nul || goto fail
 copy /y "%M%\nova-lm\tree_lm.h" "%LR%\plugins\nova-lm\" >nul || goto fail
-copy /y "%M%\nova-lm\build-win.cmake" "%LR%\plugins\nova-lm\CMakeLists.txt" >nul || goto fail
+copy /y "%M%\nova-lm\build-win.cmake" "%LR%\plugins\nova-lm\" >nul || goto fail
+copy /y "%W%\include\NovaModelApi.h" "%LR%\plugins\nova-lm\" >nul || goto fail
+git -C "%LR%" apply --directory=plugins/nova-lm "%~dp0nova-lm-windows.patch" || goto fail
+copy /y "%LR%\plugins\nova-lm\build-win.cmake" "%LR%\plugins\nova-lm\CMakeLists.txt" >nul || goto fail
 rem Nova patch on librime (nova-macos\nova-lm\librime-nova.patch). Skip if already applied.
 git -C "%LR%" apply --reverse --check "%M%\nova-lm\librime-nova.patch" >nul 2>&1 || git -C "%LR%" apply "%M%\nova-lm\librime-nova.patch" || goto fail
 call :librime || goto fail
@@ -31,10 +40,17 @@ if not exist "%W%\nova-ui\include" mkdir "%W%\nova-ui\include"
 copy /y "%M%\nova-ui\src\*.cc" "%W%\nova-ui\src\" >nul || goto fail
 copy /y "%M%\nova-ui\src\*.h" "%W%\nova-ui\src\" >nul 2>&1
 copy /y "%M%\nova-ui\include\*.h" "%W%\nova-ui\include\" >nul || goto fail
+git -C "%W%" apply --directory=nova-ui "%~dp0nova-ui-windows.patch" || goto fail
 if not exist "%W%\lib64" mkdir "%W%\lib64"
 copy /y "%LR%\dist\include\rime_*.h" "%W%\include\" >nul || goto fail
 copy /y "%LR%\dist\lib\rime.lib" "%W%\lib64\" >nul || goto fail
 copy /y "%LR%\dist\lib\rime.dll" "%W%\output\" >nul || goto fail
+if "%GGML_SHARED%"=="ON" (
+  if not exist "%W%\output\ggml-runtime" mkdir "%W%\output\ggml-runtime"
+  for %%f in (ggml.dll ggml-base.dll ggml-cpu.dll ggml-vulkan.dll) do (
+    copy /y "%R%\ggml-vulkan-install\bin\%%f" "%W%\output\ggml-runtime\" >nul || goto fail
+  )
+)
 rem Build Tools has no MFC; the .rc files only need afxres.h for winres.h, so use a stub
 copy /y "%~dp0inc\afxres.h" "%W%\include\afxres.h" >nul || goto fail
 call :weasel64 || goto fail
@@ -59,16 +75,21 @@ if not exist "%VSWHERE%" (echo [build] Visual Studio not found. & exit /b 1)
 for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
 if not defined VSDIR (echo [build] VS C++ tools not found. & exit /b 1)
 set "VCVARS=%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat"
+set "VCVARS_TOOLSET="
+if exist "%VSDIR%\VC\Auxiliary\Build\Microsoft.VCToolsVersion.%PLATFORM_TOOLSET%.default.txt" (
+  for /f "usebackq delims=" %%i in ("%VSDIR%\VC\Auxiliary\Build\Microsoft.VCToolsVersion.%PLATFORM_TOOLSET%.default.txt") do set "VCVARS_TOOLSET=-vcvars_ver=%%i"
+)
 set "CMAKEBIN=%VSDIR%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
 set "NINJABIN=%VSDIR%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
 exit /b 0
 
 :librime
 setlocal
-call "%VCVARS%" x64 >nul || exit /b 1
+call "%VCVARS%" x64 %VCVARS_TOOLSET% >nul || exit /b 1
 set "PATH=%CMAKEBIN%;%NINJABIN%;%PATH%"
+set "_CL_=%_CL_% /utf-8"
 set "LRF=%LR:\=/%"
-cmake -S "%LR%" -B "%LR%\build" -G Ninja -DCMAKE_BUILD_TYPE:STRING=Release "-DCMAKE_USER_MAKE_RULES_OVERRIDE:PATH=%LRF%/cmake/c_flag_overrides.cmake" "-DCMAKE_USER_MAKE_RULES_OVERRIDE_CXX:PATH=%LRF%/cmake/cxx_flag_overrides.cmake" -DCMAKE_EXE_LINKER_FLAGS_INIT:STRING=-llibcmt -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_STATIC=ON -DBUILD_SHARED_LIBS=ON -DBUILD_TEST=OFF -DENABLE_LOGGING=ON "-DCMAKE_PREFIX_PATH:PATH=%LRF%" "-DCMAKE_INSTALL_PREFIX:PATH=%LRF%/dist" "-DNOVA_GGML_DIR:PATH=%R:\=/%/ggml-install" > "%R%\build-librime.log" 2>&1 || (type "%R%\build-librime.log" & exit /b 1)
+cmake -S "%LR%" -B "%LR%\build" -G Ninja -DCMAKE_BUILD_TYPE:STRING=Release "-DCMAKE_USER_MAKE_RULES_OVERRIDE:PATH=%LRF%/cmake/c_flag_overrides.cmake" "-DCMAKE_USER_MAKE_RULES_OVERRIDE_CXX:PATH=%LRF%/cmake/cxx_flag_overrides.cmake" -DCMAKE_EXE_LINKER_FLAGS_INIT:STRING=-llibcmt -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_STATIC=ON -DBUILD_SHARED_LIBS=ON -DBUILD_TEST=OFF -DENABLE_LOGGING=ON "-DCMAKE_PREFIX_PATH:PATH=%LRF%" "-DCMAKE_INSTALL_PREFIX:PATH=%LRF%/dist" "-DNOVA_GGML_DIR:PATH=%GGML_PATH%" -DNOVA_GGML_SHARED=%GGML_SHARED% > "%R%\build-librime.log" 2>&1 || (type "%R%\build-librime.log" & exit /b 1)
 cmake --build "%LR%\build" --target install -j 8 >> "%R%\build-librime.log" 2>&1 || (type "%R%\build-librime.log" & exit /b 1)
 findstr /c:"rime_plugins_modules: lua;nova_lm;octagram" "%R%\build-librime.log" >nul || (echo [build] librime plugins missing, see build-librime.log & exit /b 1)
 endlocal
@@ -76,7 +97,7 @@ exit /b 0
 
 :weasel64
 setlocal
-call "%VCVARS%" x64 >nul || exit /b 1
+call "%VCVARS%" x64 %VCVARS_TOOLSET% >nul || exit /b 1
 set "INCLUDE=%~dp0inc;%INCLUDE%"
 cd /d "%W%"
 cscript //nologo render.js weasel.props BOOST_ROOT PLATFORM_TOOLSET VERSION_MAJOR VERSION_MINOR VERSION_PATCH PRODUCT_VERSION FILE_VERSION || exit /b 1
@@ -86,7 +107,7 @@ exit /b 0
 
 :weasel32
 setlocal
-call "%VCVARS%" x86 >nul || exit /b 1
+call "%VCVARS%" x86 %VCVARS_TOOLSET% >nul || exit /b 1
 set "INCLUDE=%~dp0inc;%INCLUDE%"
 cd /d "%W%"
 msbuild WeaselTSF\WeaselTSF.vcxproj /m /t:Build /p:Configuration=Release /p:Platform=Win32 /p:SolutionDir=%W%\ /p:WindowsTargetPlatformVersion=%SDKVER% /nologo /v:minimal > "%R%\build-weasel32.log" 2>&1 || (findstr /i "error" "%R%\build-weasel32.log" & exit /b 1)

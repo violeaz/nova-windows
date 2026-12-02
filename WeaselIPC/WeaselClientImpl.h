@@ -12,6 +12,7 @@ class ClientImpl {
   bool Connect(ServerLauncher const& launcher);
   void Disconnect();
   void ShutdownServer();
+  void SetNotificationWindow(HWND window) { notification_window = window; }
   void StartSession();
   void EndSession();
   void StartMaintenance();
@@ -43,6 +44,7 @@ class ClientImpl {
   UINT session_id;
   std::wstring app_name;
   bool is_ime;
+  HWND notification_window = nullptr;
 
   PipeChannel<PipeMessage> channel;
 };

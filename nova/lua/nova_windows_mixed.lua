@@ -1,0 +1,59 @@
+-- Shared English boundaries for double-pinyin conversion and the word tree.
+-- The converter supplies its tables, avoiding a require cycle.
+local M = {}
+local remembered = require("nova_windows_acronyms")
+local spelling = require("nova_windows_english")
+local acronyms = {
+    ai = "AI", api = "API", cpu = "CPU", cuda = "CUDA", fcitx = "fcitx",
+    gpu = "GPU", gpt = "GPT", http = "HTTP", https = "HTTPS", ide = "IDE",
+    json = "JSON", llm = "LLM", ram = "RAM", sdk = "SDK", sql = "SQL",
+    ssd = "SSD", tsf = "TSF", ui = "UI", usb = "USB", url = "URL", vpn = "VPN",
+}
+M.acronyms = acronyms
+local function syllable(tables,name,pair) return tables.sp[name][pair] end
+local function pair_kind(code) return code:sub(-1)=="V" and "j" or "s" end
+function M.parts(raw, name, tables)
+    if #raw > 100 or not raw:match("^[a-z;]+$") then return end
+    local paths, saw_acronym = { [#raw + 1] = { score = 0 } }, false
+    for i = #raw, 1, -1 do
+        local tail = paths[i + 2]
+        local pair = syllable(tables, name, raw:sub(i, i + 1))
+        if pair and tail then
+            paths[i] = { code = tables.code[pair], score = tail.score, next = i + 2 }
+        end
+        -- Keep abbreviated Chinese around an English word readable as well.
+        -- This uses the same initial fallback as the double-pinyin converter.
+        local initial=tables.sp_first[name][raw:sub(i,i)]
+        if not pair and initial and paths[i+1] then
+            paths[i]={code=initial.."V",score=paths[i+1].score-0.5,next=i+1}
+        end
+        for size = math.min(32,#raw-i+1), 2, -1 do
+            local part = raw:sub(i, i + size - 1)
+            local invalid_pair=#part==4 and (not syllable(tables,name,part:sub(1,2))
+                or not syllable(tables,name,part:sub(3,4)))
+            local word = (part ~= "ui" or #raw == 2) and (acronyms[part] or remembered.get(part) or spelling.embedded(part,invalid_pair))
+            tail = paths[i + size]
+            if word and tail and (not paths[i] or tail.score + size - 1 > paths[i].score) then
+                paths[i] = { word = word, score = tail.score + size - 1, next = i + size }
+                saw_acronym = true
+            end
+        end
+    end
+    if not saw_acronym or not paths[1] or paths[1].score == 0 then return end
+    local parts, pos = {}, 1
+    while pos <= #raw do
+        local part, previous = paths[pos], parts[#parts]
+        if part.word then
+            parts[#parts + 1] = { word = part.word, start = pos - 1, stop = part.next - 1 }
+        elseif previous and previous.code then
+            previous.code, previous.stop = previous.code .. part.code, part.next - 1
+            previous.units[#previous.units+1]={raw=raw:sub(pos,part.next-1),code=part.code,kind=pair_kind(part.code)}
+        else
+            parts[#parts + 1] = { code = part.code, start = pos - 1, stop = part.next - 1, units={{raw=raw:sub(pos,part.next-1),code=part.code,kind=pair_kind(part.code)}} }
+        end
+        pos = part.next
+    end
+    return parts
+end
+
+return M

@@ -1,0 +1,732 @@
+--- a/tree_lm.h
++++ b/tree_lm.h
+@@ -15,6 +15,8 @@
+ #include <ggml.h>
+ #include <gguf.h>
+ 
++#include <array>
++#include <filesystem>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
+@@ -27,6 +29,7 @@
+   ggml_tensor *fc1 = nullptr, *fb1 = nullptr, *fc2 = nullptr, *fb2 = nullptr;
+   int layer = 0, h = 0, nout = 0;
+   bool ok = false;
++  std::array<std::vector<float>, 4> host;
+ };
+ 
+ class TreeLM {
+@@ -44,7 +47,7 @@
+   // backend_dir: where the ggml CPU backend libraries are (libggml-cpu-*.so); empty means
+   // ggml's built-in search path.
+   bool load(const std::string &path, int threads, int cap, const std::string &backend_dir = "", bool want_ent = false,
+-            bool want_seg = false) {
++            bool want_seg = false, bool gpu = false) {
+     // The CPU backend runs on libomp, whose workers busy-wait 200 ms after each parallel region by default.
+     // In an input method that burns several cores after every key. 0 is slower (a graph wakes
+     // the workers many times); 5 ms keeps them warm within one key: 400 typed sentences give
+@@ -53,9 +56,26 @@
+ #ifndef _WIN32
+     setenv("KMP_BLOCKTIME", "5", 0);
+ #endif
+-    if (!backend_dir.empty()) ggml_backend_load_all_from_path(backend_dir.c_str());
+-    if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) ggml_backend_load_all();
+-    be_ = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
++    if (gpu) {
++      if (backend_dir.empty()) return false;
++      const auto dll = std::filesystem::u8path(backend_dir) / "ggml-vulkan.dll";
++      static auto vulkan = ggml_backend_load(dll.string().c_str());
++      if (!vulkan) return false;
++      for (auto type : {GGML_BACKEND_DEVICE_TYPE_GPU, GGML_BACKEND_DEVICE_TYPE_IGPU}) {
++        for (size_t i = 0; !be_ && i < ggml_backend_reg_dev_count(vulkan); ++i) {
++          auto device = ggml_backend_reg_dev_get(vulkan, i);
++          if (ggml_backend_dev_type(device) == type)
++            be_ = ggml_backend_dev_init(device, nullptr);
++        }
++      }
++    } else {
++      if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) && !backend_dir.empty()) {
++        const auto dll = std::filesystem::u8path(backend_dir) / "ggml-cpu.dll";
++        ggml_backend_load(dll.string().c_str());
++      }
++      be_ = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
++    }
++    gpu_ = gpu;
+     if (!be_) return false;
+     auto set_threads = (ggml_backend_set_n_threads_t)ggml_backend_reg_get_proc_address(
+         ggml_backend_dev_backend_reg(ggml_backend_get_device(be_)), "ggml_backend_set_n_threads");
+@@ -65,7 +85,7 @@
+     ggml_backend_buffer_type_t repack = nullptr;
+     ggml_backend_dev_t dev = ggml_backend_get_device(be_);
+     auto reg = ggml_backend_dev_backend_reg(dev);
+-    if (auto fx = (ggml_backend_dev_get_extra_bufts_t)ggml_backend_reg_get_proc_address(
++    if (!gpu_) if (auto fx = (ggml_backend_dev_get_extra_bufts_t)ggml_backend_reg_get_proc_address(
+             reg, "ggml_backend_dev_get_extra_bufts"))
+       for (auto *b = fx(dev); b && *b; b++)
+         if (strstr(ggml_backend_buft_name(*b), "REPACK")) repack = *b;
+@@ -88,13 +108,20 @@
+     if (!g) return false;
+     auto u32 = [&](const char *k) {
+       int64_t id = gguf_find_key(g, k);
+-      return id < 0 ? 0 : (int)gguf_get_val_u32(g, id);
++      return id < 0 || gguf_get_kv_type(g, id) != GGUF_TYPE_UINT32 ? 0 : (int)gguf_get_val_u32(g, id);
+     };
+     L_ = u32("gpt2.block_count");
+     D_ = u32("gpt2.embedding_length");
+     NH_ = u32("gpt2.attention.head_count");
+     int64_t tk = gguf_find_key(g, "tokenizer.ggml.tokens");
+-    if (!L_ || !D_ || !NH_ || tk < 0) { gguf_free(g); ggml_free(meta); return false; }
++    const int64_t arch = gguf_find_key(g, "general.architecture");
++    if (arch < 0 || gguf_get_kv_type(g, arch) != GGUF_TYPE_STRING ||
++        strcmp(gguf_get_val_str(g, arch), "gpt2") ||
++        L_ < 1 || L_ > 32 || D_ < 1 || D_ > 4096 || NH_ < 1 || D_ % NH_ ||
++        tk < 0 || gguf_get_kv_type(g, tk) != GGUF_TYPE_ARRAY ||
++        gguf_get_arr_type(g, tk) != GGUF_TYPE_STRING) {
++      gguf_free(g); ggml_free(meta); return false;
++    }
+     for (size_t i = 0, n = gguf_get_arr_n(g, tk); i < n; i++) tokens_.push_back(gguf_get_arr_str(g, tk, i));
+     // Entity head (nova.ent.*) and segmentation head (nova.seg.*), see probs(); a file without one, or with one this
+     // code does not know, just has no such head.
+@@ -102,7 +129,8 @@
+     {
+       int64_t et = gguf_find_key(g, "nova.ent.tags");
+       static const char *kTags[] = {"O", "B-PER", "I-PER", "B-LOC", "I-LOC"};
+-      ent_meta = et >= 0 && gguf_get_arr_n(g, et) == 5;
++      ent_meta = et >= 0 && gguf_get_kv_type(g, et) == GGUF_TYPE_ARRAY &&
++                 gguf_get_arr_type(g, et) == GGUF_TYPE_STRING && gguf_get_arr_n(g, et) == 5;
+       for (int i = 0; ent_meta && i < 5; i++) ent_meta = !strcmp(gguf_get_arr_str(g, et, i), kTags[i]);
+       ent_.layer = u32("nova.ent.layer");
+       ent_.h = u32("nova.ent.hidden");
+@@ -140,15 +168,17 @@
+       }
+     wbuf_ = ggml_backend_alloc_ctx_tensors(wctx_, be_);
+     if (repack) rbuf_ = ggml_backend_alloc_ctx_tensors_from_buft(rctx_, repack);
+-    FILE *f = fopen(path.c_str(), "rb");
+-    bool ok = f != nullptr;
++    FILE *f = _wfopen(std::filesystem::u8path(path).c_str(), L"rb");
++    bool ok = f && wbuf_ && (!repack || rbuf_);
+     std::vector<char> tmp;
+     for (int64_t i = 0; ok && i < nt; i++) {
+       tmp.resize(ggml_nbytes(dst[i].first));
+-      fseek(f, (long)(gguf_get_data_offset(g) + gguf_get_tensor_offset(g, i)), SEEK_SET);
+-      ok = fread(tmp.data(), 1, tmp.size(), f) == tmp.size();
++      ok = _fseeki64(f, gguf_get_data_offset(g) + gguf_get_tensor_offset(g, i), SEEK_SET) == 0 &&
++           fread(tmp.data(), 1, tmp.size(), f) == tmp.size();
+       if (!ok) break;
+       ggml_backend_tensor_set(dst[i].first, tmp.data(), 0, tmp.size());
++      if (gpu_ && !strcmp(gguf_get_tensor_name(g, i), "token_embd.weight"))
++        embeddings_ = tmp;
+       if (dst[i].second) ggml_backend_tensor_set(dst[i].second, tmp.data(), 0, tmp.size());
+     }
+     if (f) fclose(f);
+@@ -161,6 +191,7 @@
+     if (!wte_ || !wpe_ || !out_) return false;
+     V_ = (int)wte_->ne[1];
+     npos_ = (int)wpe_->ne[1];
++    if (!valid_weights()) return false;
+     ent_.ok = want_ent && ent_meta && bind(ent_, "ent");
+     seg_.ok = want_seg && seg_meta && bind(seg_, "seg");
+     // Both heads read the same node vector e: with the two at different layers, the segmentation head goes.
+@@ -179,7 +210,15 @@
+     meta_.resize(ggml_tensor_overhead() * 4096 + ggml_graph_overhead_custom(4096, false));
+     row_.resize(D_);
+     ebuf_.resize(V_);
+-    return true;
++    if (!kbuf_ || !galloc_) return false;
++    // Check the backend and GPT-2 tensor layout before publishing the model.
++    // Include more than one query row as tree branches run batched.
++    const int root = add(-1, 0);
++    add(root, 0);
++    add(root, 0);
++    flush();
++    truncate(0);
++    return !failed_;
+   }
+ 
+   const std::vector<std::string> &tokens() const { return tokens_; }
+@@ -198,8 +237,10 @@
+   bool probs(const Head &hd, int slot, const std::vector<int> &chain, std::vector<float> *out) {
+     if (!hd.ok) return false;
+     const int n = (int)chain.size(), H = hd.h, ld = 3 * D_ + 2, T = hd.nout;
+-    const float *W1 = (const float *)hd.fc1->data, *b1 = (const float *)hd.fb1->data;
+-    const float *W2 = (const float *)hd.fc2->data, *b2 = (const float *)hd.fb2->data;
++    const float *W1 = gpu_ ? hd.host[0].data() : (const float *)hd.fc1->data;
++    const float *b1 = gpu_ ? hd.host[1].data() : (const float *)hd.fb1->data;
++    const float *W2 = gpu_ ? hd.host[2].data() : (const float *)hd.fc2->data;
++    const float *b2 = gpu_ ? hd.host[3].data() : (const float *)hd.fb2->data;
+     for (int c : chain) {
+       Node &nd = nodes_[c];
+       if ((int)nd.e.size() != D_) return false;
+@@ -263,7 +304,8 @@
+   // log p(tok | node and its ancestors). The node must be flushed.
+   float logp(int node, int tok) {
+     const Node &p = nodes_[node];
+-    const char *src = (const char *)wte_->data + (size_t)tok * wte_->nb[1];
++    if (p.h.empty()) return -100.f;
++    const char *src = (gpu_ ? embeddings_.data() : (const char *)wte_->data) + (size_t)tok * wte_->nb[1];
+     if (wte_->type == GGML_TYPE_F32) memcpy(row_.data(), src, D_ * sizeof(float));
+     else ggml_get_type_traits(wte_->type)->to_float(src, row_.data(), D_);
+     float s;
+@@ -328,7 +370,20 @@
+     ggml_build_forward_expand(gf, x);
+     ggml_build_forward_expand(gf, logits);
+     if (ent_x) ggml_build_forward_expand(gf, ent_x);
+-    ggml_gallocr_alloc_graph(galloc_, gf);
++    if (gpu_) {
++      for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
++        if (!ggml_backend_supports_op(be_, ggml_graph_node(gf, i))) {
++          failed_ = true;
++          ggml_free(ctx);
++          return;
++        }
++      }
++    }
++    if (!ggml_gallocr_alloc_graph(galloc_, gf)) {
++      failed_ = true;
++      ggml_free(ctx);
++      return;
++    }
+ 
+     std::vector<int32_t> tv(n), pv(n);
+     std::vector<float> mv((size_t)nkv * n, -INFINITY);
+@@ -342,14 +397,24 @@
+     std::vector<ggml_fp16_t> mh(mv.size());
+     ggml_fp32_to_fp16_row(mv.data(), mh.data(), (int64_t)mv.size());
+     ggml_backend_tensor_set(mask, mh.data(), 0, mh.size() * sizeof(ggml_fp16_t));
+-    ggml_backend_graph_compute(be_, gf);
+-
+-    const float *hx = (const float *)x->data, *lg = (const float *)logits->data;
++    if (ggml_backend_graph_compute(be_, gf) != GGML_STATUS_SUCCESS) {
++      failed_ = true;
++      ggml_free(ctx);
++      return;
++    }
++
++    const auto read = [&](ggml_tensor *t, std::vector<float> &buffer) {
++      if (!gpu_) return static_cast<const float *>(t->data);
++      buffer.resize(ggml_nelements(t));
++      ggml_backend_tensor_get(t, buffer.data(), 0, ggml_nbytes(t));
++      return static_cast<const float *>(buffer.data());
++    };
++    const float *hx = read(x, host_hidden_), *lg = read(logits, host_logits_);
++    const float *ex = ent_x ? read(ent_x, host_entity_) : nullptr;
+     for (int r = 0; r < n; r++) {
+       Node &nd = nodes_[c0 + r];
+       nd.h.assign(hx + (size_t)r * D_, hx + (size_t)(r + 1) * D_);
+       if (ent_x) {
+-        const float *ex = (const float *)ent_x->data;
+         nd.e.assign(ex + (size_t)r * D_, ex + (size_t)(r + 1) * D_);
+       }
+       const float *row = lg + (size_t)r * V_;
+@@ -396,11 +461,56 @@
+     char nm[32];
+     auto get = [&](const char *s) { snprintf(nm, sizeof nm, "%s.%s", pre, s); return W(nm); };
+     hd.fc1 = get("fc1.w"); hd.fb1 = get("fc1.bias"); hd.fc2 = get("fc2.w"); hd.fb2 = get("fc2.bias");
+-    return hd.fc1 && hd.fb1 && hd.fc2 && hd.fb2 && hd.layer >= 1 && hd.layer < L_ && hd.h > 0 && hd.nout <= 8 &&
++    const bool valid = hd.fc1 && hd.fb1 && hd.fc2 && hd.fb2 && hd.layer >= 1 && hd.layer < L_ && hd.h > 0 && hd.nout <= 8 &&
+            hd.fc1->type == GGML_TYPE_F32 && hd.fc2->type == GGML_TYPE_F32 && hd.fb1->type == GGML_TYPE_F32 &&
+            hd.fb2->type == GGML_TYPE_F32 && hd.fc1->ne[0] == 3 * D_ + 2 && hd.fc1->ne[1] == hd.h &&
+            hd.fc2->ne[0] == hd.h && hd.fc2->ne[1] == hd.nout && hd.fb1->ne[0] == hd.h && hd.fb2->ne[0] == hd.nout;
+-  }
++    if (valid && gpu_) {
++      size_t i = 0;
++      for (auto *tensor : {hd.fc1, hd.fb1, hd.fc2, hd.fb2}) {
++        auto &copy = hd.host[i++];
++        copy.resize(ggml_nelements(tensor));
++        ggml_backend_tensor_get(tensor, copy.data(), 0, ggml_nbytes(tensor));
++      }
++    }
++    return valid;
++  }
++
++  bool valid_weights() const {
++    const auto matrix = [](const ggml_tensor *t, int64_t a, int64_t b) {
++      return t && t->ne[0] == a && t->ne[1] == b && t->ne[2] == 1 && t->ne[3] == 1;
++    };
++    const auto vec = [&](const ggml_tensor *t, int64_t n) {
++      return matrix(t, n, 1) && t->type == GGML_TYPE_F32;
++    };
++    if (V_ < 102 || tokens_.size() != static_cast<size_t>(V_) || npos_ < 128 ||
++        !matrix(wte_, D_, V_) || !matrix(wpe_, D_, npos_) || !matrix(out_, D_, V_) ||
++        (wte_->type != GGML_TYPE_F32 && !ggml_get_type_traits(wte_->type)->to_float) ||
++        !vec(W("output_norm.weight"), D_) || !vec(W("output_norm.bias"), D_))
++      return false;
++    char name[64];
++    for (int layer = 0; layer < L_; ++layer) {
++      auto weight = [&](const char *suffix) {
++        snprintf(name, sizeof name, "blk.%d.%s", layer, suffix);
++        return W(name);
++      };
++      auto *ffn = weight("ffn_up.weight");
++      if (!ffn || ffn->ne[1] <= 0 || ffn->ne[1] > 4 * D_ ||
++          !matrix(ffn, D_, ffn->ne[1]) || !vec(weight("ffn_up.bias"), ffn->ne[1]) ||
++          !matrix(weight("ffn_down.weight"), ffn->ne[1], D_) ||
++          !vec(weight("ffn_down.bias"), D_) || !vec(weight("ffn_norm.weight"), D_) ||
++          !vec(weight("ffn_norm.bias"), D_) || !vec(weight("attn_norm.weight"), D_) ||
++          !vec(weight("attn_norm.bias"), D_) || !matrix(weight("attn_qkv.weight"), D_, 3 * D_) ||
++          !vec(weight("attn_qkv.bias"), 3 * D_) || !matrix(weight("attn_output.weight"), D_, D_) ||
++          !vec(weight("attn_output.bias"), D_))
++        return false;
++    }
++    return true;
++  }
++
++  bool gpu_ = false, failed_ = false;
++  std::vector<char> embeddings_;
++  std::vector<float> host_hidden_, host_logits_, host_entity_;
+   int L_ = 0, D_ = 0, NH_ = 0, V_ = 0, npos_ = 0, cap_ = 0, done_ = 0;
+   ggml_backend_t be_ = nullptr;
+   ggml_context *wctx_ = nullptr, *rctx_ = nullptr, *kctx_ = nullptr;
+--- a/nova_lm.cc
++++ b/nova_lm.cc
+@@ -21,8 +21,9 @@
+ // With `repick` on, a block GPT-2 would write differently (its share is below `repick_tau` and
+ // another text has a larger share) takes that text: the first candidate and the tree change, and
+ // the decoder's text becomes the alternative. Blocks nova_sentences froze (s flag) and blocks the
+-// user chose stay as they are, and so do blocks whose text the user picked before (w flag, nova_picked.lua:
+-// nova-macos#19) and blocks with an abbreviated syllable (full-pinyin `nh`, see
++// user chose stay as they are, as do standalone learned words and blocks with an abbreviated syllable.
++// Previously learned words (w flag) get a finite prior in a sentence, so surrounding text can override them.
++// For abbreviated syllables (full-pinyin `nh`, see
+ // kWildcard); they are still marked orange and keep GPT-2's alternative. Off unless nova_lm/repick is set; nova.schema.yaml turns it on.
+ // Typed key by key over the same 26 domains
+ // (repick_tau 0.2): whole sentences right 57.4% -> 77.3%, 1387 sentences fixed and 96 broken of
+@@ -125,6 +126,8 @@
+ #include <unordered_map>
+ 
+ #include "tree_lm.h"
++#include "NovaModelApi.h"
++#include <windows.h>
+ 
+ namespace nova_lm {
+ 
+@@ -316,23 +319,27 @@
+ 
+ // The packaged app keeps the ggml CPU backends in a nova-lm folder next to this plugin.
+ static string backend_dir() {
+-#ifdef _WIN32
+-  return "";  // ggml and its CPU backend are linked into the plugin, nothing to load
++#ifdef NOVA_GGML_SHARED
++  HMODULE module = nullptr;
++  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                         GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                         reinterpret_cast<LPCWSTR>(&backend_dir), &module)) return {};
++  std::wstring name(32768, L'\0');
++  const auto count = GetModuleFileNameW(module, name.data(), static_cast<DWORD>(name.size()));
++  if (!count || count >= name.size()) return {};
++  name.resize(count);
++  return std::filesystem::path(name).parent_path().u8string();
+ #else
+-  Dl_info info;
+-  if (!dladdr((const void *)&backend_dir, &info) || !info.dli_fname) return "";
+-  string self = info.dli_fname;
+-  return self.substr(0, self.rfind('/') + 1) + "nova-lm";
++  return "";
+ #endif
+ }
+-
+ // `nova_lm/entity` of the filter built last (every deploy builds them again), before the model loads: the entity head
+ // costs time on every key, so a model loaded without the wish does not compute it. See model() for switching it.
+ static std::atomic<bool> g_want_ent{false};
+ static bool g_loaded_ent = false;  // the wish g_loaded_from was loaded with
+ 
+ static std::shared_ptr<Model> load_model(const string &model_path, const string &charmap_path, const string &rare_path,
+-                                         const string &lexicon_path, int threads, int cap, bool want_ent) {
++                                         const string &lexicon_path, int threads, int cap, bool want_ent, bool gpu) {
+   auto m = std::make_shared<Model>();
+   string line;
+   if (!lexicon_path.empty()) {
+@@ -367,7 +374,7 @@
+     m->reading[f[0] + f[1]] = (float)std::log(share);
+     if (share < rare_share) m->rare[f[0]] += decode(f[1]);
+   }
+-  if (!m->lm.load(model_path, threads, cap, backend_dir(), want_ent, true)) return nullptr;
++  if (!m->lm.load(model_path, threads, cap, backend_dir(), want_ent, true, gpu)) return nullptr;
+   const auto &toks = m->lm.tokens();
+   for (int i = 0; i < (int)toks.size(); i++) {
+     u32string t = decode(toks[i]);
+@@ -385,35 +392,109 @@
+       if (it != m->vocab.end() && !m->is_rare(line, c)) list.emplace_back(it->second, c);
+     }
+   }
+-  return m->allowed.empty() ? nullptr : m;
++  const bool supported_tokens = m->cls < (int)toks.size() && m->unk < (int)toks.size() &&
++                                toks[m->cls] == "[CLS]" && toks[m->unk] == "[UNK]";
++  return !supported_tokens || m->allowed.empty() ? nullptr : m;
+ }
+ 
+ // Load in the background the first time; the filter passes everything through until it is ready.
+ // After `nova_lm/entity` is switched and redeployed, the model is loaded again in the background, with or without the
+ // entity head; the old one serves until then.
+-static std::shared_ptr<Model> model(const string &model_path, const string &charmap_path, const string &rare_path,
+-                                    const string &lexicon_path, int threads) {
++struct LoadRequest {
++  string path, charmap, rare, lexicon;
++  int threads = 0;
++};
++
++static LoadRequest g_request;
++static std::thread g_worker;
++static bool g_gpu = false;
++static unsigned g_generation = 0;
++static nova::ModelStatus g_status = nova::ModelStatus::Waiting;
++
++// g_mutex protects the request, loaded model and all inference using its cache.
++static void start_model_locked() {
++  const auto request = g_request;
++  const string &path = request.path;
++  if (g_loading || path.empty() || request.charmap.empty()) return;
++  const bool want_ent = g_want_ent.load();
++  if (g_loaded_from == path && g_loaded_ent == want_ent) return;
++  if (g_worker.joinable()) g_worker.join();
++  const auto generation = g_generation;
++  const bool gpu = g_gpu;
++  g_loaded_from = path;
++  g_loaded_ent = want_ent;
++  g_status = nova::ModelStatus::Loading;
++  g_loading = true;
++  g_worker = std::thread([=] {
++    std::shared_ptr<Model> loaded;
++    bool is_gpu = false;
++    try {
++      if (gpu && !backend_dir().empty()) {
++        loaded = load_model(path, request.charmap, request.rare, request.lexicon,
++                            request.threads, 2048, want_ent, true);
++        is_gpu = static_cast<bool>(loaded);
++      }
++      if (!loaded)
++        loaded = load_model(path, request.charmap, request.rare, request.lexicon,
++                            request.threads, 2048, want_ent, false);
++    } catch (const std::exception &err) {
++      LOG(ERROR) << "Nova model: " << err.what();
++    }
++    std::lock_guard<std::mutex> lock(g_mutex);
++    g_loading = false;
++    if (generation != g_generation) return;
++    if (loaded) {
++      g_model = std::move(loaded);
++      g_status = is_gpu ? nova::ModelStatus::Gpu
++                        : gpu ? nova::ModelStatus::CpuFallback : nova::ModelStatus::Cpu;
++    } else {
++      g_status = nova::ModelStatus::Failed;
++    }
++  });
++}
++
++static std::shared_ptr<Model> model(const string &path, const string &charmap, const string &rare,
++                                    const string &lexicon, int threads) {
+   std::lock_guard<std::mutex> lock(g_mutex);
+-  const bool want_ent = g_want_ent.load();
+-  if (g_loading || model_path.empty() || charmap_path.empty()) return g_model;
+-  // one attempt per path and wish, so a broken file is not reloaded on every key
+-  if (g_loaded_from == model_path ? g_loaded_ent == want_ent : g_model != nullptr) return g_model;
+-  g_loading = true;
+-  g_loaded_from = model_path;
+-  g_loaded_ent = want_ent;
+-  std::thread([=] {
+-    auto t0 = std::chrono::steady_clock::now();
+-    auto m = load_model(model_path, charmap_path, rare_path, lexicon_path, threads, 2048, want_ent);
+-    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+-    log_line(string(m ? "load ok " : "load FAILED ") + model_path + " " + std::to_string((int)ms) + "ms");
++  g_request = {path, charmap, rare, lexicon, threads};
++  start_model_locked();
++  return g_model;
++}
++
++static void reload(bool gpu) {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  ++g_generation;
++  g_gpu = gpu;
++  g_loaded_from.clear();
++  g_model.reset();
++  g_status = g_loading ? nova::ModelStatus::Loading : nova::ModelStatus::Waiting;
++  start_model_locked();
++}
++
++static nova::ModelStatus status() {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  start_model_locked();
++  return g_status;
++}
++
++static void finish() {
++  {
+     std::lock_guard<std::mutex> lock(g_mutex);
+-    if (m || !g_model) g_model = m;  // a failed reload keeps the model that works
+-    g_loading = false;
+-  }).detach();
+-  return g_model;
++    ++g_generation;
++    g_request = {};
++    g_model.reset();
++    g_loaded_from.clear();
++    g_status = nova::ModelStatus::Waiting;
++  }
++  if (g_worker.joinable()) g_worker.join();
+ }
+ 
+ // Filter ---------------------------------------------------------------------
++
++class NovaLmFilter;
++// Rime invokes both filters on its engine thread. Reuse the same scorer and
++// committed context, without a second model or changes to the local first text.
++static std::unordered_map<rime::Engine*, NovaLmFilter*> reviewers;
+ 
+ class NovaLmFilter : public rime::Filter {
+  public:
+@@ -454,6 +535,7 @@
+       }
+     }
+     if (!enabled_) return;
++    reviewers[engine_] = this;
+     model_file_ = resolve(model_file_);
+     charmap_file_ = resolve(charmap_file_);
+     rare_file_ = resolve(rare_file_);
+@@ -501,11 +583,125 @@
+     });
+   }
+ 
+-  ~NovaLmFilter() override { commit_.disconnect(); }
++  ~NovaLmFilter() override {
++    commit_.disconnect();
++    auto found = reviewers.find(engine_);
++    if (found != reviewers.end() && found->second == this) reviewers.erase(found);
++  }
++
++  void ReviewWindows(const string& first) {
++    auto* ctx = engine_->context();
++    const string tree = ctx->get_property("nova_tree");
++    if (ctx->get_property("nova_windows_tree") != tree || tree.empty()) {
++      if (debug_) ctx->set_property("nova_windows_review","");
++      return;
++    }
++    auto m = ready();
++    const string signature = ctx->input() + '\n' + tree + '\n' + encode(history_);
++    if (review_model_.lock() == m && review_signature_ == signature) {
++      ctx->set_property("nova_tree", review_tree_);
++      ctx->set_property("nova_windows_tree", review_tree_);
++      if (debug_) ctx->set_property("nova_windows_review",review_debug_);
++      return;
++    }
++    vector<vector<string>> lines;
++    std::unordered_map<size_t, size_t> offsets;
++    u32string text;
++    size_t end = 0;
++    bool valid = true;
++    for (const auto& line : split(tree, '\n')) {
++      auto fields = split(line, '\t');
++      if (fields.size() < 5) return;
++      size_t a = strtoul(fields[1].c_str(), nullptr, 10), b = strtoul(fields[2].c_str(), nullptr, 10);
++      auto word = decode(split(fields[4], '\x1f')[0]);
++      if (a != end || b <= a) valid = false;
++      offsets[a] = text.size();
++      if (b - a == word.size() * 2 && std::all_of(word.begin(), word.end(), is_han))
++        for (size_t i=1; i<word.size(); ++i) offsets[a+i*2] = text.size()+i;
++      text += word; offsets[b] = text.size(); end = b;
++      lines.push_back(std::move(fields));
++    }
++    valid = valid && end == ctx->input().size() && encode(text) == first && text.size() <= 64;
++    struct Proposal { size_t line, field; u32string text; char kind; bool manual; float gain = -1000; };
++    vector<Proposal> proposals;
++    for (size_t i=0; i<lines.size(); ++i) for (size_t j=5; j<lines[i].size(); ++j) {
++      auto p = split(lines[i][j], '\x1f');
++      if (p.size()<4 || p[1].size()!=1 || string("nsej").find(p[1][0])==string::npos) continue;
++      size_t a=strtoul(p[3].c_str(),nullptr,10), b=strtoul(p[2].c_str(),nullptr,10);
++      bool span=valid && offsets.count(a) && offsets.count(b) && b>a;
++      auto replacement=decode(p[0]);
++      bool literal = !replacement.empty() && std::all_of(replacement.begin(), replacement.end(),
++          [](char32_t c) { return (c>=U'A' && c<=U'Z') || (c>=U'a' && c<=U'z'); });
++      bool manual = p[1]=="e" && ((literal && a==0 && b==ctx->input().size()) || lines[i][0].find('f')!=string::npos);
++      if (p[1]=="j" && ctx->input().size()<=6) manual=true;
++      u32string sentence;
++      if (span) sentence=text.substr(0,offsets[a])+replacement+text.substr(offsets[b]);
++      proposals.push_back({i,j,std::move(sentence),p[1][0],manual});
++    }
++    if (proposals.empty()) {
++      if (debug_) ctx->set_property("nova_windows_review","");
++      return;
++    }
++    if (m && valid) {
++      std::lock_guard<std::mutex> lock(g_mutex);
++      prepare(*m);
++      auto add = [&] {
++        if (node(*m,text)<0) return false;
++        for (size_t i=0; i<std::min<size_t>(16,proposals.size()); ++i)
++          if (!proposals[i].text.empty() && node(*m,proposals[i].text)<0) return false;
++        return true;
++      };
++      bool capacity=add();
++      if (!capacity) {
++        m->lm.truncate(context_.size()); reset_tree(); capacity=add();
++      }
++      if (capacity) {
++        m->lm.flush();
++        const float baseline=score(*m,text);
++        for (size_t i=0; i<std::min<size_t>(16,proposals.size()); ++i)
++          if (!proposals[i].text.empty()) proposals[i].gain=score(*m,proposals[i].text)-baseline;
++      }
++    }
++    std::ostringstream diagnostic;
++    float best_typo=-1000;
++    for (const auto& p:proposals) if (p.kind=='n' || p.kind=='s') best_typo=std::max(best_typo,p.gain);
++    vector<float> winning_gains;
++    for (const auto& p:proposals) if (p.kind=='n' || p.kind=='s') winning_gains.push_back(p.gain);
++    std::sort(winning_gains.begin(),winning_gains.end(),std::greater<float>());
++    const float fourth=winning_gains.size()>4 ? winning_gains[3] : -1000;
++    size_t kept_typos=0;
++    for (auto it=proposals.rbegin(); it!=proposals.rend(); ++it) {
++      // Editing an already valid spelling needs evidence, rather than filling
++      // four slots with the least unlikely guesses. Manual lookup stays usable.
++      float margin=it->kind=='j' ? -1.f : it->kind=='e' ? 0.f : 1.f;
++      bool keep=it->manual || it->gain>=margin;
++      if (it->kind=='n' || it->kind=='s') {
++        auto replacement=decode(split(lines[it->line][it->field],'\x1f')[0]);
++        keep=keep && it->gain>=best_typo-3.f && it->gain>=fourth && kept_typos<4;
++        // Do not promote synthetic two-character combinations over real words.
++        if (m && replacement.size()==2 && !m->lexicon.empty() && !m->lexicon.count(replacement)) keep=false;
++        if (keep) ++kept_typos;
++      }
++      if (debug_) diagnostic << encode(it->text) << '\t' << it->kind << '\t' << it->gain << '\t' << keep << '\n';
++      if (!keep) lines[it->line].erase(lines[it->line].begin()+it->field);
++    }
++    std::ostringstream out;
++    for (size_t i=0; i<lines.size(); ++i) {
++      if (lines[i].size()==5) {
++        auto& flags=lines[i][0]; flags.erase(std::remove(flags.begin(),flags.end(),'o'),flags.end());
++      }
++      for (size_t j=0; j<lines[i].size(); ++j) out << (j ? "\t" : i ? "\n" : "") << lines[i][j];
++    }
++    review_signature_=signature; review_tree_=out.str(); review_model_=m;
++    ctx->set_property("nova_tree",review_tree_);
++    ctx->set_property("nova_windows_tree",review_tree_);
++    review_debug_=diagnostic.str();
++    if (debug_) ctx->set_property("nova_windows_review",review_debug_);
++  }
+ 
+   rime::an<rime::Translation> Apply(rime::an<rime::Translation> translation, rime::CandidateList *candidates) override {
+     if (!enabled_) return translation;
+-    auto m = ready();
++    auto m = model(model_file_, charmap_file_, rare_file_, lexicon_file_, threads_);
+     rime::Context *ctx = engine_->context();
+     if (!m || !ctx) {
+       if (ctx && log_on()) log_line("key\t" + ctx->input() + "\tmodel not ready");
+@@ -618,8 +814,7 @@
+   // nova_sentences leaves the orange marks and the order of typo fixes to this filter only once
+   // property nova_lm_ready is "1"; with the plugin or the model missing it keeps doing both.
+   void announce(rime::Context *ctx) {
+-    if (announced_ || !ctx) return;
+-    announced_ = true;
++    if (!ctx || ctx->get_property("nova_lm_ready") == "1") return;
+     ctx->set_property("nova_lm_ready", "1");
+   }
+ 
+@@ -1231,6 +1426,14 @@
+     for (const auto &s : sentences) scored.emplace(s, score(m, s, &words, &keys));
+     if (beams_.size() == top.size() + 1)
+       for (const auto &b : beams_.back()) scored.emplace(b.text, b.score);
++    // A historical choice is evidence, not a pin in this composition. Give it
++    // four times the model mass; a sufficiently better contextual reading wins.
++    // Apply the same prior to decoder and beam sentences, once per word.
++    for (auto &[sentence, value] : scored)
++      for (const auto &blk : blocks)
++        if (blk.user && !blk.chosen && blk.b - blk.a < top.size() &&
++            sentence.compare(blk.a, blk.b - blk.a, top, blk.a, blk.b - blk.a) == 0)
++          value += std::log(4.0f);
+     float best = -INFINITY;
+     for (const auto &[s, v] : scored) best = std::max(best, v);
+     double z = 0;
+@@ -1247,6 +1450,10 @@
+       string text = encode(t);
+       auto age = last_ages_.find(blk.fields[1] + ":" + blk.fields[2] + ":" + text);
+       string &flags = blk.fields[0];
++      if (blk.user && split(blk.fields[4], '\x1f')[0] != text) {
++        flags.erase(std::remove(flags.begin(), flags.end(), 'w'), flags.end());
++        blk.user = false;
++      }
+       flags = flags.substr(0, flags.find('a')) + "a" + std::to_string(age == last_ages_.end() ? 0 : age->second + step);
+       blk.fields[4] = text + "\x1f";
+     };
+@@ -1305,7 +1512,8 @@
+       if (blk.de) retext(blk, top.substr(blk.a, blk.b - blk.a));
+       double alt_mass = assess(blk);
+       u32string cur = top.substr(blk.a, blk.b - blk.a);
+-      if (repick_ && !blk.aux && !blk.abbr && !blk.user && !blk.focus && (!blk.frozen || repick_frozen_) && blk.alt.size() == cur.size() &&
++      const bool standalone_user = blk.user && cur.size() == top.size();
++      if (repick_ && !blk.aux && !blk.abbr && !standalone_user && !blk.focus && (!blk.frozen || repick_frozen_) && blk.alt.size() == cur.size() &&
+           blk.conf < repick_tau_ && alt_mass > blk.conf) {
+         top.replace(blk.a, cur.size(), blk.alt);
+         retext(blk, blk.alt);
+@@ -1455,6 +1663,8 @@
+   }
+ 
+   bool enabled_ = false, debug_ = false;
++  string review_signature_, review_tree_, review_debug_;
++  std::weak_ptr<Model> review_model_;
+   string model_file_ = "nova_lm/gpt2.gguf", charmap_file_ = "nova_lm/charmap.tsv", rare_file_ = "nova_rare.txt";
+   string lexicon_file_ = "nova_lexicon.txt";  // same file nova_sentences.lua reads
+   double tau_ = 0.075;
+@@ -1466,7 +1676,6 @@
+   double entity_thr_ = 0.8;  // nova_lm/entity_threshold: least probability of any character's tag inside a name
+   std::unordered_map<string, char> last_marks_;  // `from:to:text` of the blocks marked '&' or '%' on the last key
+   double reading_w_ = 0;  // weight of ln P(code | character), see score()
+-  bool announced_ = false;  // nova_lm_ready is set, see announce()
+   int swaps_ = 0;  // blocks re-picked on the last key
+   int resegments_ = 0;  // runs of blocks cut again on the last key, see resegment()
+   // Blocks of the last key (`from:to:text`) and how many syllables each has kept its text.
+@@ -1491,12 +1700,34 @@
+   vector<string> beam_keys_;
+ };
+ 
++class NovaWindowsReviewFilter : public rime::Filter {
++ public:
++  explicit NovaWindowsReviewFilter(const rime::Ticket& ticket) : Filter(ticket) {}
++  rime::an<rime::Translation> Apply(rime::an<rime::Translation> translation, rime::CandidateList*) override {
++    if (!translation || translation->exhausted()) return translation;
++    auto first=translation->Peek(); // Lua publishes its proposed tree lazily.
++    auto found=reviewers.find(engine_);
++    if (first && found!=reviewers.end()) found->second->ReviewWindows(first->text());
++    return translation;
++  }
++};
++
+ }  // namespace nova_lm
+ 
+ static void rime_nova_lm_initialize() {
+   rime::Registry::instance().Register("nova_lm_filter", new rime::Component<nova_lm::NovaLmFilter>);
+-}
+-
+-static void rime_nova_lm_finalize() {}
+-
+-RIME_REGISTER_MODULE(nova_lm)
++  rime::Registry::instance().Register("nova_windows_review", new rime::Component<nova_lm::NovaWindowsReviewFilter>);
++}
++
++static void rime_nova_lm_finalize() { nova_lm::finish(); }
++
++static RimeCustomApi* nova_model_api() {
++  static nova::ModelApi api = {
++      sizeof(nova::ModelApi) - sizeof(int), nova_lm::reload, nova_lm::status,
++  };
++  return reinterpret_cast<RimeCustomApi*>(&api);
++}
++
++RIME_REGISTER_CUSTOM_MODULE(nova_lm) {
++  module->get_api = nova_model_api;
++}
+--- a/build-win.cmake
++++ b/build-win.cmake
+@@ -20,8 +20,12 @@
+ 
+ set(nova_ggml_libs
+   ${NOVA_GGML_DIR}/lib/ggml.lib
+-  ${NOVA_GGML_DIR}/lib/ggml-cpu.lib
+   ${NOVA_GGML_DIR}/lib/ggml-base.lib)
++if(NOVA_GGML_SHARED)
++  target_compile_definitions(rime-nova-lm-objs PRIVATE GGML_SHARED NOVA_GGML_SHARED)
++else()
++  list(INSERT nova_ggml_libs 1 ${NOVA_GGML_DIR}/lib/ggml-cpu.lib)
++endif()
+ 
+ set(plugin_name rime-nova-lm PARENT_SCOPE)
+ set(plugin_objs $<TARGET_OBJECTS:rime-nova-lm-objs> PARENT_SCOPE)

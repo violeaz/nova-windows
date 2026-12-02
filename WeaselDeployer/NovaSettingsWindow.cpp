@@ -6,6 +6,7 @@
 #include <WeaselIPC.h>
 #include <WeaselUtility.h>
 #include <NovaOptions.h>
+#include <NovaModelSettings.h>
 #include <atlbase.h>
 #include <atlhost.h>
 #include <commctrl.h>
@@ -21,23 +22,28 @@ namespace {
 
 constexpr wchar_t kClass[] = L"NovaSettingsWindow";
 constexpr UINT_PTR kTimer = 1;
+constexpr UINT_PTR kModelTimer = 2;
 
 enum : int {
   IDC_TAB = 100,
   IDC_LAYOUT = 110,   // 110…114，顺序同 nova::kLayouts
-  IDC_TOGGLE = 120,   // 120…127，顺序同 nova::kToggles
+  IDC_TOGGLE = 200,   // 200…212，顺序同 nova::kToggles
   IDC_AUX = 130,      // 130…132，顺序同 nova_aux::kSchemes
   IDC_OPEN_DIR = 140,
   IDC_RELOAD = 141,
   IDC_OPEN_HELP = 142,
   IDC_EXPORT_LOGS = 143,
   IDC_HOTKEY = 150,   // 150…153，顺序同 nova::kHotkeys
+  IDC_MODEL_RELOAD = 160,
+  IDC_SUGGESTION_DELAY = 162,
+  IDC_AUTO_SUGGESTIONS = 163,
 };
 
 enum Page {
   kLayoutPage,
   kOptionsPage,
   kAppearancePage,
+  kModelPage,
   kHelpPage,
   kAdvancedPage,
   kPageCount
@@ -60,6 +66,11 @@ struct Window {
   HWND help = NULL;
   HWND reload = NULL, reload_status = NULL;
   HWND export_status = NULL;
+  HWND model_device = NULL;
+  HWND model_status = NULL;
+  HWND suggestion_delay = NULL;
+  HWND automatic_suggestions = NULL;
+  HWND suggestion_delay_value = NULL;
 
   nova_aux::Builder builder;
   std::thread worker;
@@ -71,10 +82,41 @@ struct Window {
 
 Window* g = nullptr;
 
+
+
 void notify_server() {
   weasel::Client client;
   if (client.Connect())
     client.TrayCommand(ID_NOVA_OPTIONS_CHANGED);
+}
+
+const wchar_t* model_status_message(nova::ModelStatus status) {
+  switch (status) {
+    case nova::ModelStatus::Waiting: return L"等待首次输入。";
+    case nova::ModelStatus::Loading: return L"正在加载模型…";
+    case nova::ModelStatus::Cpu: return L"模型已加载，使用 CPU。";
+    case nova::ModelStatus::Gpu: return L"模型已加载，使用 GPU。";
+    case nova::ModelStatus::CpuFallback: return L"GPU 不可用，模型已用 CPU 加载。";
+    case nova::ModelStatus::Failed: return L"内置模型加载失败。";
+    case nova::ModelStatus::Unavailable: return L"当前输入法服务不支持模型重载。";
+  }
+  return L"";
+}
+
+void reload_model() {
+  if (!nova::set_model_gpu(ComboBox_GetCurSel(g->model_device) == 1)) {
+    SetWindowTextW(g->model_status, L"无法保存模型设置。");
+    return;
+  }
+  weasel::Client client;
+  if (!client.Connect()) {
+    SetWindowTextW(g->model_status, L"设置已保存，输入法服务启动后生效。");
+    return;
+  }
+  nova::set_model_status(nova::ModelStatus::Loading);
+  client.TrayCommand(ID_NOVA_MODEL_RELOAD);
+  SetWindowTextW(g->model_status, model_status_message(nova::ModelStatus::Loading));
+  SetTimer(g->hwnd, kModelTimer, 250, nullptr);
 }
 
 HWND add(Page page,
@@ -112,7 +154,19 @@ void show_page(int page) {
   }
 }
 
+void suggestion_controls() {
+  const bool enabled = Button_GetCheck(g->automatic_suggestions) == BST_CHECKED;
+  EnableWindow(g->suggestion_delay, enabled);
+  EnableWindow(g->suggestion_delay_value, enabled);
+  wchar_t value[32];
+  swprintf_s(value, L"%.1f 秒", SendMessageW(g->suggestion_delay, TBM_GETPOS, 0, 0) / 10.0);
+  SetWindowTextW(g->suggestion_delay_value, value);
+}
+
 void sync_from_registry() {
+  Button_SetCheck(g->automatic_suggestions, nova::automatic_suggestions() ? BST_CHECKED : BST_UNCHECKED);
+  SendMessageW(g->suggestion_delay, TBM_SETPOS, TRUE, (nova::suggestion_delay_ms() + 50) / 100);
+  suggestion_controls();
   const std::wstring cur = nova::layout();
   for (size_t i = 0; i < std::size(nova::kLayouts); ++i)
     Button_SetCheck(g->layouts[i],
@@ -232,7 +286,7 @@ void build() {
                            (HMENU)(INT_PTR)IDC_TAB, GetModuleHandle(NULL), NULL);
   SendMessageW(g->tab, WM_SETFONT, (WPARAM)g->font, TRUE);
   const wchar_t* titles[kPageCount] = {L"输入方式", L"选项", L"外观",
-                                       L"使用说明", L"高级"};
+                                       L"模型", L"使用说明", L"高级"};
   for (int i = 0; i < kPageCount; ++i) {
     TCITEMW item = {TCIF_TEXT};
     item.pszText = (LPWSTR)titles[i];
@@ -253,13 +307,34 @@ void build() {
   label(kLayoutPage,
         L"托盘菜单「输入方式」里也能换。全拼可以只打声母，也会自动纠正常见的打错键。",
         x, top + 32 + 5 * 28 + 12, w, 40);
+  g->automatic_suggestions = add(kLayoutPage, L"BUTTON", L"自动显示新增备选",
+      BS_AUTOCHECKBOX | WS_TABSTOP, x, top + 234, w, 24, IDC_AUTO_SUGGESTIONS);
+  label(kLayoutPage, L"停顿时间", x + 8, top + 276, 96);
+  g->suggestion_delay = add(kLayoutPage, TRACKBAR_CLASSW, L"",
+      TBS_HORZ | TBS_AUTOTICKS | WS_TABSTOP,
+      x + 108, top + 264, 260, 40, IDC_SUGGESTION_DELAY);
+  SendMessageW(g->suggestion_delay, TBM_SETRANGE, TRUE, MAKELPARAM(0, 50));
+  SendMessageW(g->suggestion_delay, TBM_SETTICFREQ, 10, 0);
+  SendMessageW(g->suggestion_delay, TBM_SETLINESIZE, 0, 1);
+  SendMessageW(g->suggestion_delay, TBM_SETPAGESIZE, 0, 5);
+  g->suggestion_delay_value = label(kLayoutPage, L"", x + 378, top + 276, 80);
+  label(kLayoutPage, L"0 秒", x + 112, top + 305, 64);
+  label(kLayoutPage, L"5 秒", x + 338, top + 305, 64);
+  label(kLayoutPage,
+        L"停下打字后显示新增的简拼、纠错及缩写备选，0 秒立即显示。"
+        L"关闭自动显示后，点击词块或用 Tab 选词时才提供。"
+        L"普通候选不受影响。",
+        x, top + 338, w, 66);
 
   // 选项
-  // 前三个是通用开关，后面是全拼专用（全拼补全、模糊音），中间加一行小标题。
+  // 通用开关之后是全拼补全和模糊音。
   const wchar_t* toggle_names[] = {
       L"全角字符",
       L"中文状态下用英文标点",
-      L"中英混输：打英文单词出英文（github、readme）",
+      L"中英混输：英文整词、常用缩写及缩写记忆",
+      L"双拼简拼：声母也参与整词解码",
+      L"双拼邻键纠错：提供相邻键误按的备选",
+      L"双拼顺序纠错：提供相邻字母颠倒的备选",
       L"全拼补全：没打完也出候选",
       L"模糊音：平翘舌（zh/z、ch/c、sh/s）",
       L"模糊音：前后鼻音（an/ang、en/eng、in/ing、ian/iang、uan/uang）",
@@ -269,15 +344,16 @@ void build() {
   static_assert(std::size(toggle_names) == std::size(nova::kToggles));
   int y = top;
   for (size_t i = 0; i < std::size(nova::kToggles); ++i) {
-    if (i == 3) {
+    if (i == 6) {
       y += 6;
       label(kOptionsPage, L"全拼（只在全拼下生效，默认关）", x, y, w, 20, true);
       y += 24;
     }
     g->toggles[i] = add(kOptionsPage, L"BUTTON", toggle_names[i],
-                        BS_AUTOCHECKBOX | WS_TABSTOP, x + (i >= 3 ? 8 : 0), y,
+                        BS_AUTOCHECKBOX | WS_TABSTOP, x + (i >= 6 ? 8 : 0), y,
                         w - 8, 24, IDC_TOGGLE + (int)i);
-    y += 26;
+    y += 24;
+
   }
   // 候选里的光标移动：每个动作一个下拉框，两列。两个动作不能用同一组键，选了被占着的会退回去并提示。
   y += 8;
@@ -324,6 +400,37 @@ void build() {
   fonts.dpi = g->dpi;
   nova_theme_ui::BuildPage(g->hwnd, fonts, x, top, w,
                            &g->pages[kAppearancePage]);
+
+  label(kModelPage, L"内置模型", x, top, w, 20, true);
+  label(kModelPage, L"推理设备", x, top + 35, 90);
+  g->model_device = add(kModelPage, WC_COMBOBOXW, L"",
+                        CBS_DROPDOWNLIST | WS_TABSTOP, x + 94, top + 31,
+                        220, 100);
+  ComboBox_AddString(g->model_device, L"CPU");
+  ComboBox_AddString(g->model_device, L"GPU（Vulkan）");
+  ComboBox_SetCurSel(g->model_device, nova::model_gpu() ? 1 : 0);
+  add(kModelPage, L"BUTTON", L"重载内置模型", BS_PUSHBUTTON | WS_TABSTOP,
+      x, top + 72, 128, 30, IDC_MODEL_RELOAD);
+  g->model_status = label(kModelPage, model_status_message(nova::model_status()),
+                          x, top + 110, w, 34);
+
+  label(kModelPage, L"自定义模型（待办）", x, top + 170, w, 20, true);
+  label(kModelPage, L"模型路径列表", x, top + 200, w);
+  add(kModelPage, L"LISTBOX", L"", WS_DISABLED | WS_BORDER | LBS_NOINTEGRALHEIGHT,
+      x, top + 222, w, 120);
+  label(kModelPage, L"GGUF 文件路径", x, top + 354, w);
+  add(kModelPage, L"EDIT", L"", WS_DISABLED | WS_BORDER | ES_AUTOHSCROLL,
+      x, top + 376, w - 98, 25);
+  add(kModelPage, L"BUTTON", L"浏览…", WS_DISABLED | BS_PUSHBUTTON,
+      x + w - 88, top + 376, 88, 25);
+  add(kModelPage, L"BUTTON", L"添加", WS_DISABLED | BS_PUSHBUTTON,
+      x, top + 413, 76, 28);
+  add(kModelPage, L"BUTTON", L"保存修改", WS_DISABLED | BS_PUSHBUTTON,
+      x + 86, top + 413, 94, 28);
+  add(kModelPage, L"BUTTON", L"从列表移除", WS_DISABLED | BS_PUSHBUTTON,
+      x + 190, top + 413, 112, 28);
+  add(kModelPage, L"BUTTON", L"重载所选模型", WS_DISABLED | BS_PUSHBUTTON,
+      x, top + 455, 128, 30);
 
   // 使用说明：用系统自带的网页控件显示安装目录里的 help.html。
   const std::wstring url = L"file:///" + help_path().wstring();
@@ -372,6 +479,13 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (nova_theme_ui::OnCommand(hwnd, wp, lp))
         return 0;
       const int id = LOWORD(wp);
+      if (id == IDC_AUTO_SUGGESTIONS && HIWORD(wp) == BN_CLICKED) {
+        nova::set_automatic_suggestions(Button_GetCheck(g->automatic_suggestions) == BST_CHECKED);
+        suggestion_controls();
+        notify_server();
+        return 0;
+      }
+
       if (id >= IDC_HOTKEY &&
           id < IDC_HOTKEY + (int)std::size(nova::kHotkeys)) {
         if (HIWORD(wp) != CBN_SELCHANGE)
@@ -408,6 +522,8 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       } else if (id == IDC_OPEN_DIR) {
         ShellExecuteW(NULL, L"open", WeaselUserDataPath().c_str(), NULL, NULL,
                       SW_SHOWNORMAL);
+      } else if (id == IDC_MODEL_RELOAD) {
+        reload_model();
       } else if (id == IDC_RELOAD) {
         if (!g->builder.running())
           start_reload();
@@ -424,17 +540,44 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
     }
+    case WM_HSCROLL:
+      if ((HWND)lp == g->suggestion_delay) {
+        suggestion_controls();
+        if (LOWORD(wp) != TB_THUMBTRACK) {
+          nova::set_suggestion_delay_ms((DWORD)SendMessageW(g->suggestion_delay, TBM_GETPOS, 0, 0) * 100);
+          notify_server();
+        }
+        return 0;
+      }
+      break;
     case WM_TIMER:
       if (wp == kTimer)
         tick();
+      if (wp == kModelTimer) {
+        const auto status = nova::model_status();
+        SetWindowTextW(g->model_status, model_status_message(status));
+        if (status != nova::ModelStatus::Loading && status != nova::ModelStatus::Waiting)
+          KillTimer(g->hwnd, kModelTimer);
+      }
       return 0;
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN: {
       // 标签放在 Tab 控件上面，用 Tab 页的白底。
       HDC dc = (HDC)wp;
+      if (!IsWindowEnabled((HWND)lp)) {
+        SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+        SetBkColor(dc, GetSysColor(COLOR_3DFACE));
+        return (LRESULT)GetSysColorBrush(COLOR_3DFACE);
+      }
       SetBkMode(dc, TRANSPARENT);
       return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
     }
+    case WM_CTLCOLORLISTBOX:
+      if (!IsWindowEnabled((HWND)lp)) {
+        SetBkColor((HDC)wp, GetSysColor(COLOR_3DFACE));
+        return (LRESULT)GetSysColorBrush(COLOR_3DFACE);
+      }
+      break;
     case WM_CLOSE:
       if (g->builder.running()) {
         MessageBoxW(hwnd, L"词库还在编译，编好以后再关闭窗口。", L"Nova 星语",
@@ -465,7 +608,7 @@ bool ActivateNovaSettings() {
 int ShowNovaSettings() {
   AtlAxWinInit();
   INITCOMMONCONTROLSEX icc = {sizeof(icc),
-                              ICC_TAB_CLASSES | ICC_PROGRESS_CLASS |
+                              ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_BAR_CLASSES |
                                   ICC_STANDARD_CLASSES};
   InitCommonControlsEx(&icc);
 
@@ -496,7 +639,7 @@ int ShowNovaSettings() {
   lf.lfWeight = FW_BOLD;
   g->bold = CreateFontIndirectW(&lf);
 
-  RECT r = {0, 0, g->px(540), g->px(706)};
+  RECT r = {0, 0, g->px(540), g->px(850)};
   const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
   AdjustWindowRectEx(&r, style, FALSE, 0);
   g->hwnd = CreateWindowExW(0, kClass, L"Nova 星语 设置", style, CW_USEDEFAULT,

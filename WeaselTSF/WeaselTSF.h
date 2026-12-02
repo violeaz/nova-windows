@@ -1,4 +1,5 @@
 #pragma once
+#include <NovaInputScope.h>
 
 #include "Globals.h"
 #include <WeaselIPC.h>
@@ -181,7 +182,8 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   BOOL _InitKeyEventSink();
   void _UninitKeyEventSink();
-  void _ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten);
+  void _ProcessKeyEvent(ITfContext* context, WPARAM wParam, LPARAM lParam,
+                        BOOL* pfEaten);
 
   BOOL _InitPreservedKey();
   void _UninitPreservedKey();
@@ -215,6 +217,19 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   DWORD _dwTextEditSinkCookie, _dwTextLayoutSinkCookie;
   BYTE _lpbKeyState[256];
   BOOL _fTestKeyDownPending, _fTestKeyUpPending;
+
+  void _InitCandidateNotification();
+  void _RefreshCandidates();
+  static LRESULT CALLBACK _CandidateWindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
+  HWND _candidateNotifyWindow = nullptr;
+  bool _keyResponsePending = false;
+  bool _inEditSession = false;
+  bool _candidateRefreshPending = false;
+  void _ResetInputScope();
+  void _UpdateInputScope(TfEditCookie cookie);
+  com_ptr<ITfContext> _candidateContext;
+  HWND _candidateWindow = nullptr;
+  nova::InputScope _candidateScope = nova::InputScope::Pending;
 
   com_ptr<ITfContext> _pEditSessionContext;
   std::wstring _editSessionText;

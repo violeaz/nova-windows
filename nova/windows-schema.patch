@@ -1,0 +1,458 @@
+--- a/lua/nova_tree_keys.lua
++++ b/lua/nova_tree_keys.lua
+@@ -188,9 +188,9 @@
+                         from = tonumber(fields[2]), to = tonumber(fields[3]),
+                         text = before_separator(fields[5]), alts = {} }
+         for i = 6, #fields do
+-            local text, _, to, from, code = fields[i]:match("^([^\31]*)\31([^\31]*)\31(%d+)\31?(%d*)\31?(%l*)")
++            local text, mark, to, from, code = fields[i]:match("^([^\31]*)\31([^\31]*)\31(%d+)\31?(%d*)\31?(%l*)")
+             block.alts[#block.alts + 1] = { text = text, to = tonumber(to), from = tonumber(from),
+-                                            code = code ~= "" and code or nil }
++                                            code = code ~= "" and code or nil, correction = mark == "n" or mark == "s" }
+         end
+         blocks[#blocks + 1] = block
+         if fields[1]:find("f", 1, true) then focus = #blocks end
+@@ -316,6 +316,7 @@
+     memory:finish_session()
+     -- 记成用户特意选的词：nova_lm_filter 不改它（nova-macos#19），见 nova_picked。
+     picked.put(text)
++    env.engine.context:set_property("nova_flush", "1")
+     return true
+ end
+ 
+@@ -408,8 +409,15 @@
+     learn_bounds(ctx, text)
+     local learned, err = pcall(learn_words, env, ctx, text)
+     if not learned then log.error("nova_tree_keys: " .. tostring(err)) end
+-    env.engine:commit_text(text)
+-    ctx:clear()
++    -- Use the regular commit notifier even when this alternative was only in
++    -- the word tree. Translators and the LM must observe the new phrase too.
++    ctx:set_property("nova_direct_commit", ctx.input .. "|" .. text)
++    ctx:refresh_non_confirmed_composition()
++    local selected=ctx:get_selected_candidate()
++    if selected and selected.text==text then ctx:commit()
++    else env.engine:commit_text(text);ctx:clear() end
++    ctx:set_property("nova_direct_commit", "")
++    ctx:set_property("nova_flush", "1")
+ end
+ 
+ local function pin_line(input, from, to, kind, text)
+@@ -467,7 +475,14 @@
+         clear(ctx)
+         ctx.input = before .. alt.code .. after
+         ctx.caret_pos = #before + #alt.code
+-        return
++        if alt.correction then
++            ctx:refresh_non_confirmed_composition()
++            local selected=ctx.composition:back()
++            if not selected then return end
++            seg=selected
++        else
++            return
++        end
+     end
+     local input = ctx.input:sub(seg._start + 1, seg._end)
+     -- 单字备选从块中间开始，只换光标处这个字。
+@@ -832,6 +847,9 @@
+     if not env.enabled or key:release() or key:super() then return 2 end
+     local code = key.keycode
+     local ctx = env.engine.context
++    local click=code==REFRESH and tonumber(ctx:get_property("nova_pick") or "") or nil
++    if code==REFRESH then ctx:set_property("nova_pick","") end
++    if click and (click<1 or click%1~=0) then click=nil end
+     if not ctx:is_composing() then return 2 end
+     -- 光标移动、换焦点块、伸缩用哪组键由设置决定。class 是这个键所在的那组键（分没分给动作都有）。
+     local action, step, class = hotkeys.action(key, ctx)
+@@ -850,7 +868,7 @@
+     -- 直接交给 Rime 的 express_editor 会提交 yit；用户要的是 git。
+     -- 别家双拼（小鹤、微软、搜狗）也一样换成了自然码：小鹤 will 在引擎里是 widl（nova-macos#9）。
+     -- 没有候选时空格也走这里，不然 Rime 把引擎里的输入当原文上屏。
+-    if (code == RETURN or code == SPACE) and not ctx:get_option("zrm") and not ctx:get_option("ascii_mode") then
++    if (code == RETURN or code == SPACE) and not ctx:get_option("ascii_mode") then
+         local seg = ctx.composition:back()
+         local raw = ctx:get_property("nova_qp_raw") or ""
+         local empty = seg and seg.menu:prepare(1) == 0
+@@ -882,7 +900,7 @@
+     if action == "syllable" then move_syllable(ctx, step) return 1 end
+     if code == HOME then set_cursor(ctx, 0, true) ctx:refresh_non_confirmed_composition() return 1 end
+     if code == END then set_cursor(ctx, #ctx.input, false) ctx:refresh_non_confirmed_composition() return 1 end
+-    if code == REFRESH then ctx:refresh_non_confirmed_composition() return 1 end
++    if code == REFRESH and not click then ctx:refresh_non_confirmed_composition() return 1 end
+     -- , . 分给了伸缩时不再翻页（-/= 照常翻）。
+     local page_key = code == PAGE_UP or code == PAGE_DOWN or ((code == COMMA or code == PERIOD) and action ~= "resize")
+     if focused and page_key then
+@@ -899,7 +917,7 @@
+         ctx:set_property("nova_list", open and "" or ctx.input)
+         return 1
+     end
+-    local is_digit = (code >= 0x31 and code <= 0x39) or code == SEMICOLON
++    local is_digit = click or (code >= 0x31 and code <= 0x39) or code == SEMICOLON
+     local is_cycle = focused and (code == UP or code == DOWN)
+     local is_resize = focused and action == "resize"
+     local is_focus = action == "focus"
+@@ -950,7 +968,7 @@
+         return 1
+     end
+     if is_digit then
+-        local chosen, alt = find_choice(blocks, focus, code == SEMICOLON and 1 or code - 0x30)
++        local chosen, alt = find_choice(blocks, focus, click or (code == SEMICOLON and 1 or code - 0x30))
+         -- ; 没有可选的备选时照常是标点。
+         if not alt and code == SEMICOLON then return 2 end
+         -- 没有这个编号时吞掉，否则选中的是面板上看不到的候选。
+@@ -963,4 +981,4 @@
+     return 1
+ end
+ 
+-return { init = init, func = func, fini = fini, replace_input = replace_input }
++return { init = init, func = func, fini = fini, replace_input = replace_input, write_word = write_word }
+--- a/lua/nova_sentences.lua
++++ b/lua/nova_sentences.lua
+@@ -573,6 +573,29 @@
+ end
+ 
+ -- extra 是原样保留的块（学到的切分，或输入没变时的整棵树），写在用户的固定段前面，同一位置以用户的为准。
++local function pin_length_matches(text, tokens, first, last, chosen)
++    if utf8.len(text) == last - first + 1 then return true end
++    -- Explicit English selections have their exact code/span checked by
++    -- parse_pins; their letter count need not equal the number of Han syllables.
++    if chosen and text:match("^[A-Za-z][A-Za-z0-9 ._+%-]*$") then return true end
++    -- AI/UI inside a combined pin replace one lowercase ai/ui token each.
++    -- Validate its position instead of counting its two ASCII letters as Han.
++    if not chosen or not (text:find("UI",1,true) or text:find("AI",1,true)) then return false end
++    local at, index = 1, first
++    while at <= #text do
++        if index > last then return false end
++        local pair=text:sub(at,at+1)
++        if (pair=="UI" or pair=="AI") and tokens[index]==pair:lower() then
++            at = at + 2
++        else
++            if utf8.codepoint(text, at) < 128 then return false end
++            at = utf8.offset(text, 2, at) or #text + 1
++        end
++        index = index + 1
++    end
++    return index == last + 1
++end
++
+ local function parse_pins(env, tokens, offsets, input, extra)
+     local value = (extra or "") .. (env.engine.context:get_property("nova_pins") or "")
+     local start_at, end_at, aux_end_at = {}, {}, {}
+@@ -597,7 +620,8 @@
+             end
+         end
+         local reopened = kind == "s" and to == open_end and #input > open_end
+-        if i and j and not reopened and input:sub(from + 1, to) == key and utf8.len(text) == j - i + 1 then
++        if i and j and not reopened and input:sub(from + 1, to) == key
++            and pin_length_matches(text, tokens, i, j, kind == "h") then
+             pins[i] = { last = j, text = text, chosen = kind == "h" }
+         end
+     end
+@@ -675,7 +699,7 @@
+ -- 返回 piece 的切法（字数列表），不需要切时返回 nil。
+ local function lexicon_split(piece)
+     local n = utf8.len(piece)
+-    if n < 3 or not lexicon_data or lexicon_count(piece) then return nil end
++    if picked.has(piece) or n < 3 or not lexicon_data or lexicon_count(piece) then return nil end
+     local chars = {}
+     for _, code in utf8.codes(piece) do chars[#chars + 1] = utf8.char(code) end
+     local log_total = math.log(lexicon_total)
+@@ -1035,7 +1059,7 @@
+         if block.overview then flags = flags .. "o" end
+         if block.uncertain then flags = flags .. "u" end
+         if block.frozen then flags = flags .. "s" end
+-        -- 块的文字是用户改过、记进用户词库的词（nova_picked）：nova_lm_filter 不改它（nova-macos#19）。
++        -- 块的文字是用户改过、记进用户词库的词（nova_picked）：nova_lm_filter 在句子中给它有限偏好，本次手动选定才锁定（nova-macos#19）。
+         if picked.has(block.text) then flags = flags .. "w" end
+         local from, to = offsets[block.first], offsets[block.last] + #tokens[block.last]
+         flags = flags .. "a" .. (ages[from .. ":" .. to .. ":" .. block.text] or 0)
+@@ -1240,6 +1264,52 @@
+     return table.concat(used)
+ end
+ 
++-- Keep explicitly learned words together even when decoder boundaries cross them.
++local function merge_picked(blocks)
++    if #blocks == 0 or not picked.any() then return blocks end
++    local text, matches, protected = top_text(blocks), {}, {}
++    local count = blocks[#blocks].last
++    if utf8.len(text) ~= count then return blocks end
++    for _, block in ipairs(blocks) do
++        if block.pinned or block.learned then
++            for at = block.first, block.last do protected[at] = true end
++        end
++    end
++    for first = 1, count do
++        local last = first
++        -- Retain complete learned phrases within a bounded window.
++        while last <= count and last < first + 24 and not protected[last] do last = last + 1 end
++        for stop = last - 1, first + 1, -1 do
++            local word = char_sub(text, first, stop)
++            if picked.has(word) then
++                matches[first] = { first = first, last = stop, text = word, pinned = false }
++                break
++            end
++        end
++    end
++    if not next(matches) then return blocks end
++    local out, at, index = {}, 1, 1
++    while at <= count do
++        if matches[at] then
++            out[#out + 1] = matches[at]
++            at = matches[at].last + 1
++        else
++            while blocks[index].last < at do index = index + 1 end
++            local source = blocks[index]
++            local stop = source.last
++            for pos = at + 1, stop do
++                if matches[pos] then stop = pos - 1 break end
++            end
++            local block = {}
++            for key, value in pairs(source) do block[key] = value end
++            block.first, block.last, block.text = at, stop, char_sub(text, at, stop)
++            out[#out + 1] = block
++            at = stop + 1
++        end
++    end
++    return out
++end
++
+ -- 返回 nova_tree 属性，以及要替换首选时的新候选。
+ local function build_tree(env, tokens, seg, cand, stop, partial)
+     local context = env.engine.context
+@@ -1271,6 +1341,7 @@
+     local blocks = build_blocks(env, tokens, pins, default_text, spans, redecode)
+     if not blocks then return nil end
+     context:set_property("nova_bounds_used", apply_bounds(blocks, tokens, offsets))
++    blocks = merge_picked(blocks)
+     -- 树原样保留时（输入没变、只多了半个音节）分组也不变。
+     if not same_input and stop == seg._end then
+         local groups = {}
+@@ -1290,6 +1361,21 @@
+     local replacement = Candidate("sentence", seg._start, stop, top_text(blocks), env.tree_debug and tree or "")
+     replacement.preedit = cand.preedit
+     return tree, replacement
++end
++
++-- Render an independently decoded Chinese run beside a literal English word.
++-- Reuse the native word segmentation, learned grouping, focus and alternatives;
++-- all serialized spans remain in the full composition's internal coordinates.
++local function mixed_tree(env, code, cand, start)
++    local tokens,pending=syllables(code)
++    if not tokens or pending~="" or utf8.len(cand.text)~=#tokens then return end
++    local blocks=build_blocks(env,tokens,{},cand.text,decoder_spans(cand,tokens))
++    if not blocks then return end
++    blocks=merge_picked(blocks)
++    local offsets=token_offsets(tokens)
++    for i=1,#offsets do offsets[i]=offsets[i]+start end
++    local focus,k=focused_index(env,blocks,offsets,tokens,Segment(0,#env.engine.context.input))
++    return serialize(env,blocks,tokens,offsets,focus,{},k)
+ end
+ 
+ -- 打错键 ------------------------------------------------------------------
+@@ -1632,4 +1718,4 @@
+ 
+ -- _syllables / _variants / _words_from / _decode / _build_tree 只给离线测试用。
+ return { init = init, func = func, fini = fini, _syllables = syllables, _variants = span_variants_for_key,
+-         _words_from = words_from, _decode = decode, _build_tree = build_tree }
++         _words_from = words_from, _decode = decode, _build_tree = build_tree, merge_picked = merge_picked, mixed_tree = mixed_tree }
+--- a/lua/nova_picked.lua
++++ b/lua/nova_picked.lua
+@@ -2,7 +2,7 @@
+ -- librime 的用户词库每次上屏都会记，普通上屏的「是」「那」也在里面，分不出哪些是用户特意选的。
+ -- 这里只记 nova_tree_keys 的 write_word 写进去的词（选过、并过、整段换过备选的，2 个字起），
+ -- 每行一个词，在用户目录下的 nova_picked.txt。nova_sentences 给文字在这里的块打 w 标记，
+--- nova_lm_filter 不改它。Shift+Delete 删词时从这里删掉，见 nova_tree_keys 的 delete_word。
++-- nova_lm_filter 在句子中给它有限偏好，本次手动选定才锁定。Shift+Delete 删词时从这里删掉，见 nova_tree_keys 的 delete_word。
+ -- 文件读写照 nova_words：隔几秒重读，先写临时文件再改名。
+ local M = {}
+ 
+@@ -27,6 +27,7 @@
+     if not force and checked and now - checked < CHECK_SECONDS then return end
+     checked = now
+     local file = io.open(path(), "r")
++    if not file and os.rename(path() .. ".bak", path()) then file = io.open(path(), "r") end
+     local data = file and file:read("a") or ""
+     if file then file:close() end
+     if data == content then return end
+@@ -49,7 +50,22 @@
+     if not file then return end
+     file:write(data)
+     file:close()
+-    if not os.rename(temp, path()) then os.remove(temp) return end
++    if not os.rename(temp, path()) then
++        -- Windows rename cannot replace an existing file. Keep a recoverable
++        -- copy until the complete replacement is in place.
++        local backup = path() .. ".bak"
++        local previous = io.open(path(), "r")
++        if not previous then os.remove(temp) return end
++        previous:close()
++        os.remove(backup)
++        if not os.rename(path(), backup) then os.remove(temp) return end
++        if not os.rename(temp, path()) then
++            os.rename(backup, path())
++            os.remove(temp)
++            return
++        end
++        os.remove(backup)
++    end
+     content = data
+ end
+ 
+@@ -73,9 +89,14 @@
+     save()
+ end
+ 
+-function M.has(text)
+-    load(false)
++function M.has(text, force)
++    load(force)
+     return set[text] == true
++end
++
++function M.any()
++    load()
++    return next(set) ~= nil
+ end
+ 
+ -- 删掉这个词；没有就什么也不做。
+--- a/lua/nova_quanpin.lua
++++ b/lua/nova_quanpin.lua
+@@ -303,6 +303,12 @@
+     end
+     build_fuzzy()
+     load_shuangpin()
++    T.sp.zrm, T.sp_key.zrm, T.sp_first.zrm = {}, {}, {}
++    for code,syllable in pairs(T.inv) do
++        T.sp.zrm[code]=syllable
++        T.sp_key.zrm[syllable]=code
++        T.sp_first.zrm[code:sub(1,1)]=code:sub(1,1)
++    end
+     return T
+ end
+ 
+@@ -312,10 +318,11 @@
+     for _, name in ipairs(SHUANGPIN) do
+         if ctx:get_option(name) then return name end
+     end
++    return "zrm"
+ end
+ 
+ -- 别家双拼的一串键切成单元：每两个键一个音节，末尾单独一个键是没打完的音节。
+-local function sp_segment(text, layout)
++local function sp_segment(text, layout, partial)
+     local sp, first, out = T.sp[layout], T.sp_first[layout], {}
+     local i = 1
+     while i <= #text do
+@@ -325,8 +332,14 @@
+             out[#out + 1] = { raw = pair, code = T.code[syllable], kind = "s", syl = syllable }
+             i = i + 2
+         elseif #pair == 1 and first[pair] then
+-            out[#out + 1] = { raw = pair, code = first[pair], kind = "p" }
++            out[#out + 1] = { raw = pair, code = first[pair] .. (partial and WILDCARD or ""), kind = partial and "j" or "p" }
+             i = i + 1
++        elseif first[pair:sub(1,1)] and pair:sub(1,1):match("[bpmfdtnlgkhjqxrzcsywviu]") then
++            -- Invalid pair: keep its initial as an abbreviation and continue
++            -- at the next key (hma -> hV + ma), instead of poisoning the tail.
++            local ch=pair:sub(1,1)
++            out[#out + 1]={raw=ch,code=first[ch]..WILDCARD,kind="j"}
++            i=i+1
+         else
+             local ch = text:sub(i, i)
+             out[#out + 1] = { raw = ch, code = ch == ";" and "" or ch, kind = "g" }
+@@ -475,19 +488,39 @@
+ end
+ 
+ -- 一段原始字母（可能夹着大写和 '）切成单元。prev、after_abbr、at_start 同上。
+-local function tokenize(raw, prev, after_abbr, layout, fuzzy, partial, at_start)
++local function tokenize(raw, prev, after_abbr, layout, fuzzy, partial, at_start, sp_partial, sp_english)
+     local sp = layout and layout ~= "quanpin"
+     local out, pos = {}, 1
+     while pos <= #raw do
+         local run = raw:match(sp and "^[%l;]+" or "^%l+", pos)
+         if run then
+-            local units = sp and sp_segment(run, layout)
++            local units = sp and sp_segment(run, layout, sp_partial)
+                 or segment(run, prev, after_abbr, fuzzy, partial, at_start and pos == 1)
++            -- Keep English edges as real token boundaries. In particular the
++            -- final k in fork must not consume the y in the following yige.
++            local mixed = sp and sp_english and require("nova_windows_mixed").parts(run,layout,T)
++            if mixed then
++                units={}
++                for _,part in ipairs(mixed) do
++                    local list=part.units or sp_segment(run:sub(part.start+1,part.stop),layout,false)
++                    for _,unit in ipairs(list) do
++                        if part.word then
++                            if #unit.code==1 then unit.code=unit.code..WILDCARD end
++                            unit.kind="e"
++                        end
++                        units[#units+1]=unit
++                    end
++                end
++            end
+             for _, unit in ipairs(units) do out[#out + 1] = unit end
+             pos = pos + #run
+         else
+             local ch = raw:sub(pos, pos)
+-            out[#out + 1] = { raw = ch, code = ch == "'" and "" or ch, kind = ch == "'" and "d" or "a" }
++            -- Literal numbers occupy an internal token, but never a reading.
++            -- nV only reserves the existing two-byte tree/caret slot; the raw
++            -- digit is rendered/committed by Windows without a Chinese reading.
++            out[#out + 1] = ch:match("%d") and {raw=ch,code="nV",kind="n"}
++                or { raw = ch, code = ch == "'" and "" or ch, kind = ch == "'" and "d" or "a" }
+             pos = pos + 1
+         end
+         local last = out[#out]
+@@ -809,6 +842,9 @@
+     local lo, hi
+     if at_end then lo, hi = math.max(1, #units - WINDOW + 1), #units
+     else lo, hi = math.max(1, j - 1), math.min(#units, j + 2) end
++    -- A word may begin beyond the normal three-unit look-behind. Reparse the
++    -- bounded double-pinyin run so an English edge cannot depend on typing speed.
++    if env.layout~="quanpin" and ctx:get_option("english") then lo,hi=1,#units end
+     local start = lo <= #units and sp[lo][1] or at
+     local window = concat(units, "raw", lo, hi)
+     window = window:sub(1, at - start) .. text .. window:sub(at - start + removed + 1)
+@@ -820,7 +856,7 @@
+     end
+     local new = {}
+     for i = 1, lo - 1 do new[#new + 1] = units[i] end
+-    for _, unit in ipairs(tokenize(window, prev, after_abbr, env.layout, env.fuzzy, ctx:get_option("quanpin_partial"), lo == 1)) do new[#new + 1] = unit end
++    for _, unit in ipairs(tokenize(window, prev, after_abbr, env.layout, env.fuzzy, ctx:get_option("quanpin_partial"), lo == 1, ctx:get_option("shuangpin_partial"), ctx:get_option("english"))) do new[#new + 1] = unit end
+     for i = hi + 1, #units do new[#new + 1] = units[i] end
+     -- 光标留在改动处的拼音位置，可以在音节中间。
+     apply(env, ctx, new, not at_end and at + #text or nil)
+@@ -881,6 +917,7 @@
+         env.fuzzy = nil
+     end
+     local code = key.keycode
++    local digit = code>=0xffb0 and code<=0xffb9
+     local lower = code >= 0x61 and code <= 0x7a
+     local upper = code >= 0x41 and code <= 0x5a
+     if not ctx:is_composing() then
+@@ -909,9 +946,25 @@
+         return 1
+     end
+     -- 微软、搜狗的 ing：跟在没打完的音节后面才是拼音。
+-    if code == SEMICOLON and env.layout ~= "quanpin" and not inside and units[#units] and units[#units].kind == "p"
++    if code == SEMICOLON and env.layout ~= "quanpin" and not inside and units[#units]
++        and (units[#units].kind == "p" or units[#units].kind == "j")
+         and T.sp[env.layout][units[#units].raw .. ";"] then
+         edit(env, ctx, raw_length, 0, ";", true)
++        return 1
++    end
++    if digit then
++        -- Preserve the visible Chinese while reserving a literal token. The
++        -- decoder must not treat its internal slot as a newly typed syllable.
++        local pins={ctx:get_property("nova_pins") or ""}
++        for line in (ctx:get_property("nova_tree") or ""):gmatch("[^\n]+") do
++            local flag,a,b,code,text=line:match("^([^\t]+)\t(%d+)\t(%d+)\t([^\t]+)\t([^\31\t]+)")
++            if text and not text:find("[%w]") then
++                pins[#pins+1]=a..":"..b..":"..ctx.input:sub(tonumber(a)+1,tonumber(b))..":"..(flag:sub(1,1)=="1" and "h" or "s")..":"..text.."\n"
++            end
++        end
++        ctx:set_property("nova_pins",table.concat(pins))
++        ctx:set_property("nova_pins_end", "")
++        edit(env,ctx,raw_cursor,0,string.char(0x30+code-0xffb0),not inside)
+         return 1
+     end
+     if lower or upper or code == APOSTROPHE then

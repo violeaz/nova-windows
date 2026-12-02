@@ -89,6 +89,10 @@ if not exist "%VSWHERE%" (echo [setup] Visual Studio not found. & exit /b 1)
 for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
 if not defined VSDIR (echo [setup] VS C++ tools not found. & exit /b 1)
 set "VCVARS=%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat"
+set "VCVARS_TOOLSET="
+if exist "%VSDIR%\VC\Auxiliary\Build\Microsoft.VCToolsVersion.%PLATFORM_TOOLSET%.default.txt" (
+  for /f "usebackq delims=" %%i in ("%VSDIR%\VC\Auxiliary\Build\Microsoft.VCToolsVersion.%PLATFORM_TOOLSET%.default.txt") do set "VCVARS_TOOLSET=-vcvars_ver=%%i"
+)
 set "CMAKEBIN=%VSDIR%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
 set "NINJABIN=%VSDIR%\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
 if not exist "%VSDIR%\VC\Tools\MSVC" (echo [setup] MSVC missing in "%VSDIR%" & exit /b 1)
@@ -122,9 +126,9 @@ rem :boost <vcvars arch> <address-model>   log in %NOVA_ROOT%\boost-<arch>.log
 set "BLIB=%BOOST_ROOT%\stage\lib\libboost_wserialization-vc143-mt-s-x%~2-1_84.lib"
 if exist "%BLIB%" exit /b 0
 setlocal
-call "%VCVARS%" %~1 >nul || exit /b 1
+call "%VCVARS%" %~1 %VCVARS_TOOLSET% >nul || exit /b 1
 cd /d "%BOOST_ROOT%"
-if not exist b2.exe call bootstrap.bat >nul || exit /b 1
+if not exist b2.exe call bootstrap.bat %PLATFORM_TOOLSET% >nul || exit /b 1
 b2 --user-config="%R%\tools\user-config.jam" -j8 --with-filesystem --with-json --with-locale --with-regex --with-serialization --with-system --with-thread define=BOOST_USE_WINAPI_VERSION=0x0603 toolset=%BJAM_TOOLSET% link=static runtime-link=static --build-type=complete architecture=x86 address-model=%~2 stage > "%R%\boost-%~1.log" 2>&1
 endlocal
 if not exist "%BLIB%" (echo [setup] boost %~1 build failed, see %R%\boost-%~1.log & exit /b 1)
@@ -133,11 +137,19 @@ exit /b 0
 rem :ggml   a subroutine because %PATH% inside a ( ) block expands before vcvarsall runs
 :ggml
 setlocal
-call "%VCVARS%" x64 >nul || exit /b 1
+call "%VCVARS%" x64 %VCVARS_TOOLSET% >nul || exit /b 1
 set "PATH=%CMAKEBIN%;%NINJABIN%;%PATH%"
 rem GGML_LLAMAFILE: ~12%% faster GPT-2 on x86. GGML_CPU_REPACK has no Q8_0 layout on x86; tree_lm.h uses it on ARM only.
-cmake -S "%R%\src\ggml" -B "%R%\src\ggml\build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_SHARED_LIBS=OFF -DGGML_BACKEND_DL=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX=ON -DGGML_AVX512=OFF -DGGML_OPENMP=OFF -DGGML_CPU_REPACK=ON -DGGML_LLAMAFILE=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF "-DCMAKE_INSTALL_PREFIX=%R:\=/%/ggml-install" > "%R%\ggml.log" 2>&1 || (type "%R%\ggml.log" & exit /b 1)
-cmake --build "%R%\src\ggml\build" -j 8 >> "%R%\ggml.log" 2>&1 || (type "%R%\ggml.log" & exit /b 1)
-cmake --install "%R%\src\ggml\build" >> "%R%\ggml.log" 2>&1 || exit /b 1
+set "GGML_PROFILE=OFF"
+set "GGML_PREFIX=ggml-install"
+set "GGML_BUILD=build"
+if defined VULKAN_SDK (
+  set "GGML_PROFILE=ON"
+  set "GGML_PREFIX=ggml-vulkan-install"
+  set "GGML_BUILD=build-vulkan"
+)
+cmake -S "%R%\src\ggml" -B "%R%\src\ggml\%GGML_BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_SHARED_LIBS=%GGML_PROFILE% -DGGML_BACKEND_DL=%GGML_PROFILE% -DGGML_VULKAN=%GGML_PROFILE% -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX=ON -DGGML_AVX512=OFF -DGGML_OPENMP=OFF -DGGML_CPU_REPACK=ON -DGGML_LLAMAFILE=ON -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF "-DCMAKE_INSTALL_PREFIX=%R:\=/%/%GGML_PREFIX%" > "%R%\ggml.log" 2>&1 || (type "%R%\ggml.log" & exit /b 1)
+cmake --build "%R%\src\ggml\%GGML_BUILD%" -j 8 >> "%R%\ggml.log" 2>&1 || (type "%R%\ggml.log" & exit /b 1)
+cmake --install "%R%\src\ggml\%GGML_BUILD%" >> "%R%\ggml.log" 2>&1 || exit /b 1
 endlocal
 exit /b 0

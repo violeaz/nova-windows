@@ -158,20 +158,11 @@ class CGetTextExtentEditSession : public CEditSession {
 };
 
 STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
-  com_ptr<ITfInsertAtSelection> pInsertAtSelection;
-  com_ptr<ITfRange> pRangeComposition;
-  ITfRange* pRange;
-  RECT rc;
-  BOOL fClipped;
-  TF_SELECTION selection;
-  ULONG nSelection;
-
-  if (FAILED(_pContext->QueryInterface(IID_ITfInsertAtSelection,
-                                       (LPVOID*)&pInsertAtSelection)))
-    return E_FAIL;
-  if (FAILED(_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection,
-                                     &nSelection)))
-    return E_FAIL;
+  RECT rc{}; BOOL fClipped = FALSE;
+  TF_SELECTION selection{}; ULONG nSelection = 0;
+  com_ptr<ITfRange> selected, range;
+  if (_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection, &nSelection) == S_OK && nSelection)
+    selected.Attach(selection.range);
 
   // Nova: keep the position taken when this input started, inline or not.
   // Without inline preedit the composition is empty, so its start is still
@@ -181,16 +172,30 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
     _pTextService->_SetCompositionPosition(_pTextService->_inputRc);
     return S_OK;
   }
-  if (_pComposition != nullptr && _pComposition->GetRange(&pRange) == S_OK) {
-    pRange->Collapse(ec, TF_ANCHOR_START);
+  if (_pComposition != nullptr && _pComposition->GetRange(&range) == S_OK) {
+    range->Collapse(ec, TF_ANCHOR_START);
   } else {
     // composition end
     // note: selection.range is always an empty range
-    pRange = selection.range;
+    range = selected;
   }
 
-  if ((_pContextView->GetTextExt(ec, pRange, &rc, &fClipped)) == S_OK &&
-      (rc.left != 0 || rc.top != 0)) {
+  bool exact = range && _pContextView->GetTextExt(ec, range, &rc, &fClipped) == S_OK
+               && rc.bottom > rc.top;
+  if (!exact) {
+    HWND window = nullptr; _pContextView->GetWnd(&window);
+    if (!window) window = GetFocus();
+    POINT caret{};
+    if (window && GetCaretPos(&caret) && ClientToScreen(window, &caret))
+      rc = {caret.x, caret.y, caret.x + 1, caret.y + 20};
+    else {
+      RECT bounds{};
+      if (!window || !GetWindowRect(window, &bounds))
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &bounds, 0);
+      rc = {bounds.left + 32, bounds.bottom - 160, bounds.left + 33, bounds.bottom - 140};
+    }
+  }
+  {
     // get the foreground window pos and check if rc from GetTextExt is out of
     // window
     if (_enhancedPosition) {
@@ -213,7 +218,7 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
         rc.bottom += offsety;
       }
     }
-    if (fixed) {
+    if (fixed && exact) {
       _pTextService->_inputRc = rc;
       _pTextService->_inputRcSet = true;
     }
@@ -225,8 +230,15 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
 /* Composition Window Handling */
 BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext) {
   com_ptr<ITfContextView> pContextView;
-  if (pContext->GetActiveView(&pContextView) != S_OK)
+  const auto fallback = [this]() {
+    RECT bounds{};
+    if (!GetWindowRect(GetFocus(), &bounds)) SystemParametersInfoW(SPI_GETWORKAREA, 0, &bounds, 0);
+    _SetCompositionPosition(RECT{bounds.left + 32, bounds.bottom - 160, bounds.left + 33, bounds.bottom - 140});
+  };
+  if (pContext->GetActiveView(&pContextView) != S_OK) {
+    fallback();
     return FALSE;
+  }
   com_ptr<CGetTextExtentEditSession> pEditSession;
   pEditSession.Attach(
       new CGetTextExtentEditSession(this, pContext, pContextView, _pComposition,
@@ -234,10 +246,11 @@ BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext) {
   if (pEditSession == NULL) {
     return FALSE;
   }
-  HRESULT hr;
-  pContext->RequestEditSession(_tfClientId, pEditSession,
+  HRESULT hr = E_FAIL;
+  HRESULT request = pContext->RequestEditSession(_tfClientId, pEditSession,
                                TF_ES_ASYNCDONTCARE | TF_ES_READ, &hr);
-  return SUCCEEDED(hr);
+  if (FAILED(request) || FAILED(hr)) fallback();
+  return SUCCEEDED(request) && SUCCEEDED(hr);
 }
 
 void WeaselTSF::_SetCompositionPosition(const RECT& rc) {
@@ -406,6 +419,7 @@ void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> pContext) {
   HRESULT hr;
 
   _pEditSessionContext = pContext;
+  _keyResponsePending = true;
 
   _pEditSessionContext->RequestEditSession(
       _tfClientId, this, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
