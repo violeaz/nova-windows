@@ -1,0 +1,1573 @@
+#pragma once
+// 插件（nova-macos docs/plugins.md）：读 manifest、校验、列出、装进用户目录。插件只是数据：双拼方案（keys.tsv）、
+// 辅助码（aux.tsv）。内置插件在 <安装目录>\data\plugins\<id>\，用户插件在用户目录的 plugins\<id>\，id 相同时用户的优先。
+//
+// 移植自 Mac 版 sources/NovaPlugins.swift，校验规则和报错文字一样；nova-macos 的 scripts/novaplugin.py
+// （nova-plugins 仓库的 CI 用）也是同一套规则，改一边要改另外两边。nova/tests/plugins/run.sh 拿同一批插件
+// 分别跑 Python 和这里的校验，比对结果。
+//
+// 只用标准库（头文件里全是 inline），不带 Windows 头：设置窗口（WeaselDeployer）、服务（RimeWithWeasel，
+// 解析选中双拼插件的文件夹）都用它，Mac 上也能单独编译测试：
+//   clang++ -std=c++17 nova/tests/plugins/novaplugin_check.cpp -Iinclude
+// 字符串一律 UTF-8。
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <map>
+#include <optional>
+#include <random>
+#include <set>
+#include <string>
+#include <system_error>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace nova_plugins {
+
+namespace fs = std::filesystem;
+
+// min_nova 和它比。和 novaplugin.py 的 NOVA_VERSION 一样，发版时一起改。
+inline constexpr const char* kNovaVersion = "1.0.5.5";
+
+// MARK: - 字符串小工具
+
+inline bool is_space(char c) {
+  return c == ' ' || c == '\t';
+}
+
+inline std::string trim(const std::string& s) {
+  size_t a = 0, b = s.size();
+  while (a < b && is_space(s[a]))
+    ++a;
+  while (b > a && is_space(s[b - 1]))
+    --b;
+  return s.substr(a, b - a);
+}
+
+inline bool starts_with(const std::string& s, const std::string& p) {
+  return s.size() >= p.size() && s.compare(0, p.size(), p) == 0;
+}
+
+inline bool ends_with(const std::string& s, const std::string& p) {
+  return s.size() >= p.size() && s.compare(s.size() - p.size(), p.size(), p) == 0;
+}
+
+inline std::vector<std::string> split(const std::string& s, char sep) {
+  std::vector<std::string> out;
+  size_t start = 0;
+  for (;;) {
+    const size_t at = s.find(sep, start);
+    if (at == std::string::npos) {
+      out.push_back(s.substr(start));
+      return out;
+    }
+    out.push_back(s.substr(start, at - start));
+    start = at + 1;
+  }
+}
+
+inline std::string join(const std::vector<std::string>& parts, const std::string& sep) {
+  std::string out;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i)
+      out += sep;
+    out += parts[i];
+  }
+  return out;
+}
+
+inline std::string lower(std::string s) {
+  for (auto& c : s)
+    if (c >= 'A' && c <= 'Z')
+      c = char(c - 'A' + 'a');
+  return s;
+}
+
+// 严格的 UTF-8 校验（和 Swift 的 String(data:encoding:.utf8) 一样：超长编码、代理区、超过 U+10FFFF 都不算）。
+inline bool valid_utf8(const std::string& s) {
+  const auto* p = reinterpret_cast<const unsigned char*>(s.data());
+  const auto* end = p + s.size();
+  while (p < end) {
+    const unsigned c = *p;
+    if (c < 0x80) {
+      ++p;
+      continue;
+    }
+    int n;
+    uint32_t v;
+    if (c >= 0xC2 && c <= 0xDF) {
+      n = 1;
+      v = c & 0x1F;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      n = 2;
+      v = c & 0x0F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      n = 3;
+      v = c & 0x07;
+    } else {
+      return false;
+    }
+    if (end - p <= n)
+      return false;
+    for (int i = 1; i <= n; ++i) {
+      if ((p[i] & 0xC0) != 0x80)
+        return false;
+      v = (v << 6) | (p[i] & 0x3F);
+    }
+    if ((n == 2 && v < 0x800) || (n == 3 && (v < 0x10000 || v > 0x10FFFF)) ||
+        (v >= 0xD800 && v <= 0xDFFF))
+      return false;
+    p += n + 1;
+  }
+  return true;
+}
+
+// 解码成码位。坏字节当成 U+FFFD（和 Swift 的 String(decoding:as:) 一样，只用在已经是 UTF-8 的数据上）。
+inline std::vector<uint32_t> scalars(const char* begin, const char* end) {
+  std::vector<uint32_t> out;
+  const auto* p = reinterpret_cast<const unsigned char*>(begin);
+  const auto* e = reinterpret_cast<const unsigned char*>(end);
+  while (p < e) {
+    const unsigned c = *p;
+    int n = 0;
+    uint32_t v = c;
+    if (c >= 0xF0 && c <= 0xF4) {
+      n = 3;
+      v = c & 0x07;
+    } else if (c >= 0xE0) {
+      n = 2;
+      v = c & 0x0F;
+    } else if (c >= 0xC2 && c <= 0xDF) {
+      n = 1;
+      v = c & 0x1F;
+    } else if (c >= 0x80) {
+      out.push_back(0xFFFD);
+      ++p;
+      continue;
+    }
+    if (e - p <= n && n > 0) {
+      out.push_back(0xFFFD);
+      ++p;
+      continue;
+    }
+    bool ok = true;
+    for (int i = 1; i <= n; ++i) {
+      if ((p[i] & 0xC0) != 0x80) {
+        ok = false;
+        break;
+      }
+      v = (v << 6) | (p[i] & 0x3F);
+    }
+    if (!ok) {
+      out.push_back(0xFFFD);
+      ++p;
+      continue;
+    }
+    out.push_back(v);
+    p += n + 1;
+  }
+  return out;
+}
+
+inline std::vector<uint32_t> scalars(const std::string& s) {
+  return scalars(s.data(), s.data() + s.size());
+}
+
+inline std::string encode(uint32_t v) {
+  std::string out;
+  if (v < 0x80) {
+    out += char(v);
+  } else if (v < 0x800) {
+    out += char(0xC0 | (v >> 6));
+    out += char(0x80 | (v & 0x3F));
+  } else if (v < 0x10000) {
+    out += char(0xE0 | (v >> 12));
+    out += char(0x80 | ((v >> 6) & 0x3F));
+    out += char(0x80 | (v & 0x3F));
+  } else {
+    out += char(0xF0 | (v >> 18));
+    out += char(0x80 | ((v >> 12) & 0x3F));
+    out += char(0x80 | ((v >> 6) & 0x3F));
+    out += char(0x80 | (v & 0x3F));
+  }
+  return out;
+}
+
+inline bool read_file(const fs::path& path, std::string* out) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return false;
+  out->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  return !in.bad();
+}
+
+inline bool write_file(const fs::path& path, const std::string& data) {
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out)
+    return false;
+  out.write(data.data(), (std::streamsize)data.size());
+  return bool(out);
+}
+
+inline std::string u8name(const fs::path& p) {
+  return p.filename().u8string();
+}
+
+// MARK: - SHA-256
+
+inline std::string sha256(const std::string& data) {
+  static const uint32_t k[64] = {
+      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+      0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+      0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+      0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+      0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+      0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+      0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+      0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+  uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+  auto rotr = [](uint32_t x, int n) { return (x >> n) | (x << (32 - n)); };
+  std::string msg = data;
+  const uint64_t bits = uint64_t(data.size()) * 8;
+  msg += char(0x80);
+  while (msg.size() % 64 != 56)
+    msg += char(0);
+  for (int i = 7; i >= 0; --i)
+    msg += char((bits >> (i * 8)) & 0xFF);
+  uint32_t w[64];
+  for (size_t off = 0; off < msg.size(); off += 64) {
+    const auto* b = reinterpret_cast<const unsigned char*>(msg.data() + off);
+    for (int i = 0; i < 16; ++i)
+      w[i] = (uint32_t(b[4 * i]) << 24) | (uint32_t(b[4 * i + 1]) << 16) |
+             (uint32_t(b[4 * i + 2]) << 8) | uint32_t(b[4 * i + 3]);
+    for (int i = 16; i < 64; ++i) {
+      const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; ++i) {
+      const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const uint32_t ch = (e & f) ^ (~e & g);
+      const uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+      const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const uint32_t mj = (a & bb) ^ (a & c) ^ (bb & c);
+      const uint32_t t2 = S0 + mj;
+      hh = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = c;
+      c = bb;
+      bb = a;
+      a = t1 + t2;
+    }
+    h[0] += a;
+    h[1] += bb;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+    h[5] += f;
+    h[6] += g;
+    h[7] += hh;
+  }
+  static const char* hex = "0123456789abcdef";
+  std::string out;
+  for (uint32_t v : h)
+    for (int i = 28; i >= 0; i -= 4)
+      out += hex[(v >> i) & 0xF];
+  return out;
+}
+
+// MARK: - manifest.yaml
+
+// manifest.yaml 只用 YAML 的一个子集：顶层「键: 值」，值可以是标量、[a, b] 或 {a: b}；
+// 「键:」后面没有值时，下一层缩进两个空格，是「名: 值」的映射或「- 项」的列表。# 后面是注释。
+struct Manifest {
+  std::map<std::string, std::string> scalars;
+  std::map<std::string, std::vector<std::string>> lists;
+  std::map<std::string, std::map<std::string, std::string>> maps;
+  std::vector<std::string> keys;
+
+  const std::string* get(const std::string& key) const {
+    auto it = scalars.find(key);
+    return it == scalars.end() ? nullptr : &it->second;
+  }
+  std::string str(const std::string& key, const std::string& fallback = "") const {
+    const auto* v = get(key);
+    return v ? *v : fallback;
+  }
+  bool has(const std::string& key) const {
+    return std::find(keys.begin(), keys.end(), key) != keys.end();
+  }
+};
+
+namespace detail {
+
+inline std::string strip_comment(const std::string& line) {
+  std::string out;
+  char quote = 0;
+  char previous = ' ';
+  for (char c : line) {
+    if (quote) {
+      if (c == quote)
+        quote = 0;
+    } else if (c == '"' || c == '\'') {
+      quote = c;
+    } else if (c == '#' && (previous == ' ' || previous == '\t')) {
+      break;
+    }
+    out += c;
+    previous = c;
+  }
+  while (!out.empty() && is_space(out.back()))
+    out.pop_back();
+  return out;
+}
+
+inline std::string scalar(const std::string& s) {
+  const std::string t = trim(s);
+  if (t.size() >= 2 && t.front() == t.back() && (t.front() == '"' || t.front() == '\''))
+    return t.substr(1, t.size() - 2);
+  return t;
+}
+
+enum class FlowKind { kScalar, kList, kMap, kBad };
+
+inline FlowKind flow(const std::string& s, std::string* sc, std::vector<std::string>* list,
+                     std::map<std::string, std::string>* map) {
+  const std::string t = trim(s);
+  if (starts_with(t, "[") && ends_with(t, "]") && t.size() >= 2) {
+    const std::string inner = trim(t.substr(1, t.size() - 2));
+    list->clear();
+    if (!inner.empty())
+      for (const auto& part : split(inner, ','))
+        list->push_back(scalar(part));
+    return FlowKind::kList;
+  }
+  if (starts_with(t, "{") && ends_with(t, "}") && t.size() >= 2) {
+    const std::string inner = trim(t.substr(1, t.size() - 2));
+    map->clear();
+    if (!inner.empty()) {
+      for (const auto& part : split(inner, ',')) {
+        const size_t colon = part.find(':');
+        if (colon == std::string::npos)
+          return FlowKind::kBad;
+        (*map)[scalar(part.substr(0, colon))] = scalar(part.substr(colon + 1));
+      }
+    }
+    return FlowKind::kMap;
+  }
+  *sc = scalar(t);
+  return FlowKind::kScalar;
+}
+
+}  // namespace detail
+
+inline Manifest parse_manifest(const std::string& input, std::vector<std::string>* errors) {
+  Manifest m;
+  std::string text;
+  for (char c : input)
+    if (c != '\r')
+      text += c;
+  std::optional<std::string> parent;
+  std::set<std::string> pending;  // 「键:」后面还没有内容的
+  const auto lines = split(text, '\n');
+  for (size_t index = 0; index < lines.size(); ++index) {
+    const std::string n = std::to_string(index + 1);
+    const std::string line = detail::strip_comment(lines[index]);
+    if (trim(line).empty())
+      continue;
+    size_t lead = 0;
+    bool tab = false;
+    while (lead < line.size() && is_space(line[lead])) {
+      if (line[lead] == '\t')
+        tab = true;
+      ++lead;
+    }
+    if (tab) {
+      errors->push_back(u8"manifest.yaml 第 " + n + u8" 行：缩进不能用 Tab");
+      continue;
+    }
+    const std::string body = trim(line);
+    if (lead == 0) {
+      const size_t colon = body.find(':');
+      if (colon == std::string::npos || colon == 0) {
+        errors->push_back(u8"manifest.yaml 第 " + n + u8" 行：应为「键: 值」");
+        parent.reset();
+        continue;
+      }
+      const std::string key = detail::scalar(body.substr(0, colon));
+      const std::string value = body.substr(colon + 1);
+      if (m.has(key))
+        errors->push_back(u8"manifest.yaml 第 " + n + u8" 行：" + key + u8" 重复");
+      m.keys.push_back(key);
+      if (trim(value).empty()) {
+        parent = key;
+        pending.insert(key);
+        continue;
+      }
+      parent.reset();
+      std::string sc;
+      std::vector<std::string> list;
+      std::map<std::string, std::string> map;
+      switch (detail::flow(value, &sc, &list, &map)) {
+        case detail::FlowKind::kScalar:
+          m.scalars[key] = sc;
+          break;
+        case detail::FlowKind::kList:
+          m.lists[key] = list;
+          break;
+        case detail::FlowKind::kMap:
+          m.maps[key] = map;
+          break;
+        case detail::FlowKind::kBad:
+          errors->push_back(u8"manifest.yaml 第 " + n + u8" 行：看不懂 " + value);
+          break;
+      }
+      continue;
+    }
+    if (lead != 2 || !parent) {
+      errors->push_back(u8"manifest.yaml 第 " + n +
+                        u8" 行：缩进只能是 0 或 2 个空格，且要跟在「键:」后面");
+      continue;
+    }
+    const std::string& p = *parent;
+    if (body == "-" || starts_with(body, "- ")) {
+      if (pending.erase(p))
+        m.lists[p] = {};
+      auto it = m.lists.find(p);
+      if (it == m.lists.end()) {
+        errors->push_back(u8"manifest.yaml 第 " + n + u8" 行：" + p + u8" 下混了列表和映射");
+        continue;
+      }
+      it->second.push_back(detail::scalar(body.substr(1)));
+      continue;
+    }
+    const size_t colon = body.find(':');
+    if (colon == std::string::npos || colon == 0) {
+      errors->push_back(u8"manifest.yaml 第 " + n + u8" 行：应为「键: 值」");
+      continue;
+    }
+    if (pending.erase(p))
+      m.maps[p] = {};
+    auto it = m.maps.find(p);
+    if (it == m.maps.end()) {
+      errors->push_back(u8"manifest.yaml 第 " + n + u8" 行：" + p + u8" 下混了列表和映射");
+      continue;
+    }
+    // 映射的值原样记成字符串（keymap 里的 {zh: v} 只给键位图用，这里不展开）。
+    it->second[detail::scalar(body.substr(0, colon))] = detail::scalar(body.substr(colon + 1));
+  }
+  for (const auto& key : pending)
+    m.scalars[key] = "";
+  return m;
+}
+
+// MARK: - 校验
+
+// 词条表里每个字出现的次数（辅助码覆盖率按它算）和按词频加权的次数（列缺码的常用字）。
+struct BaseChars {
+  std::unordered_map<uint32_t, long long> occurrences;
+  std::unordered_map<uint32_t, long long> frequency;
+
+  // nova_wx.base.txt：词\t音节连写\t词频。
+  explicit BaseChars(const std::string& base) {
+    const char* bytes = base.data();
+    const size_t total = base.size();
+    size_t start = 0;
+    while (start < total) {
+      size_t end = start;
+      while (end < total && bytes[end] != '\n')
+        ++end;
+      size_t tab = start;
+      while (tab < end && bytes[tab] != '\t')
+        ++tab;
+      size_t weight_start = end;
+      while (weight_start > tab && bytes[weight_start - 1] != '\t')
+        --weight_start;
+      long long weight = 0;
+      for (size_t i = weight_start; i < end && bytes[i] >= '0' && bytes[i] <= '9'; ++i)
+        weight = weight * 10 + (bytes[i] - '0');
+      for (uint32_t s : scalars(bytes + start, bytes + tab)) {
+        if (s == 0xB7)
+          continue;
+        occurrences[s] += 1;
+        frequency[s] += weight;
+      }
+      start = end + 1;
+    }
+  }
+};
+
+// nova_quanpin.txt：音节 → 自然码编码。
+inline std::optional<std::map<std::string, std::string>> load_syllables(const fs::path& path) {
+  std::string text;
+  if (!read_file(path, &text) || !valid_utf8(text))
+    return std::nullopt;
+  std::map<std::string, std::string> out;
+  for (const auto& line : split(text, '\n')) {
+    if (!starts_with(line, "s\t"))
+      continue;
+    const auto f = split(line, '\t');
+    if (f.size() >= 3)
+      out[f[1]] = f[2];
+  }
+  return out;
+}
+
+using Files = std::map<std::string, std::string>;  // 文件名 → 内容（不含 manifest.yaml）
+using Syllables = std::map<std::string, std::string>;
+
+inline const std::vector<std::string>& required_keys() {
+  static const std::vector<std::string> v = {"id", "type", "name", "version", "author", "license", "files"};
+  return v;
+}
+
+// 插件只是数据：带这些扩展名的文件一律拒绝。
+inline const std::set<std::string>& forbidden_extensions() {
+  static const std::set<std::string> v = {"lua", "py",  "pyc", "sh",  "bash", "zsh",  "command", "js",
+                                          "mjs", "rb",  "pl",  "so",  "dylib", "dll", "exe",     "bat",
+                                          "cmd", "ps1", "app", "jar", "scpt", "bin"};
+  return v;
+}
+
+// 打包工具顺手带进来的，忽略。
+inline bool ignored_name(const std::string& name) {
+  return name == ".DS_Store" || name == "__MACOSX";
+}
+
+inline bool valid_id(const std::string& id) {
+  if (id.empty() || id.size() > 64)
+    return false;
+  for (char c : id)
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+      return false;
+  return true;
+}
+
+inline bool valid_file_name(const std::string& name) {
+  auto alnum = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+  };
+  if (name.empty() || name.size() > 128 || !alnum(name[0]))
+    return false;
+  for (char c : name)
+    if (!(alnum(c) || c == '.' || c == '_' || c == '-'))
+      return false;
+  return true;
+}
+
+// 和 NSString.pathExtension 一样：最后一个点后面的部分；点在开头或结尾时没有扩展名。
+inline std::string path_extension(const std::string& name) {
+  const size_t dot = name.rfind('.');
+  if (dot == std::string::npos || dot == 0 || dot + 1 == name.size())
+    return "";
+  return name.substr(dot + 1);
+}
+
+inline std::vector<long long> version_tuple(const std::string& v) {
+  std::vector<long long> out;
+  std::string digits;
+  for (char c : v + " ") {
+    if (c >= '0' && c <= '9') {
+      digits += c;
+    } else if (!digits.empty()) {
+      out.push_back(std::stoll(digits.substr(0, 18)));
+      digits.clear();
+    }
+  }
+  return out;
+}
+
+// 按 UTF-8 文本读成行：去掉 BOM、每行末尾的 \r，最后一个空行不算。不是 UTF-8 时记一条错误、返回空。
+inline std::vector<std::string> text_lines(const std::string& data, const std::string& name,
+                                           std::vector<std::string>* errors) {
+  if (!valid_utf8(data)) {
+    errors->push_back(name + u8" 不是 UTF-8");
+    return {};
+  }
+  std::string text = starts_with(data, "\xEF\xBB\xBF") ? data.substr(3) : data;
+  auto lines = split(text, '\n');
+  if (!lines.empty() && lines.back().empty())
+    lines.pop_back();
+  for (auto& l : lines)
+    if (!l.empty() && l.back() == '\r')
+      l.pop_back();
+  return lines;
+}
+
+struct Check {
+  Manifest manifest;
+  std::vector<std::string> errors;
+  std::vector<std::string> warnings;
+
+  static constexpr double kAuxCoverage = 0.99;
+
+  // files：插件里除 manifest.yaml 以外的文件。syllables：nova_quanpin.txt 的「音节 → 自然码编码」。
+  Check(const Files& files,
+        const std::string& manifest_text,
+        const std::string* folder_name,
+        const Syllables* syllables,
+        const BaseChars* base,
+        const std::string& nova_version = kNovaVersion) {
+    manifest = parse_manifest(manifest_text, &errors);
+    const Manifest& m = manifest;
+    for (const auto& key : required_keys())
+      if (!m.has(key) || (key != "files" && m.str(key).empty()))
+        errors.push_back(u8"manifest 缺少 " + key);
+    const std::string id = m.str("id");
+    if (!id.empty() && !valid_id(id))
+      errors.push_back(u8"id 只能用小写字母、数字、- 和 _：" + id);
+    if (id == "quanpin")
+      errors.push_back(u8"id 不能是 " + id + u8"（Nova 保留）");
+    if (folder_name && !id.empty() && *folder_name != id)
+      errors.push_back(u8"文件夹名 " + *folder_name + u8" 和 id " + id + u8" 不一致");
+    const std::string type = m.str("type");
+    if (type != "shuangpin" && type != "aux" && type != "table" && type != "dict" && type != "theme" &&
+        type != "keymap" && type != "phrase" && type != "hook" && type != "algebra" && type != "model")
+      errors.push_back(u8"type 只能是 shuangpin | aux | table | dict | theme | keymap | phrase | hook | algebra | model");
+    else if (type == "model")
+      errors.push_back(u8"模型插件要等 Nova 1.0.6");
+    if (const auto* min_nova = m.get("min_nova")) {
+      const auto have = version_tuple(nova_version), need = version_tuple(*min_nova);
+      if (std::lexicographical_compare(have.begin(), have.end(), need.begin(), need.end()))
+        errors.push_back(u8"要 Nova " + *min_nova + u8" 以上");
+    }
+    for (const auto& kv : files)
+      if (!valid_file_name(kv.first))
+        errors.push_back(u8"文件名 " + kv.first + u8" 不合规（不能有子文件夹）");
+    check_files(files);
+    const char* need = type == "shuangpin" ? "keys.tsv"
+                     : type == "aux"       ? "aux.tsv"
+                     : type == "table"     ? "table.tsv"
+                     : type == "dict"      ? "words.tsv"
+                     : type == "theme"     ? "theme.yaml"
+                     : type == "keymap"    ? "keys.yaml"
+                     : type == "phrase"    ? "phrases.tsv"
+                     : type == "hook"      ? "hook.lua"
+                     : type == "algebra"   ? "rules.tsv"
+                                           : nullptr;
+    if (need) {
+      auto it = files.find(need);
+      if (it == files.end())
+        errors.push_back(type + u8" 插件要有 " + need);
+      else if (type == "shuangpin")
+        check_shuangpin(it->second, syllables);
+      else if (type == "aux")
+        check_aux(it->second, base);
+      else if (type == "table")
+        check_table(it->second);
+      else if (type == "dict")
+        check_dict(it->second, syllables);
+      else if (type == "theme")
+        check_theme(it->second);
+      else if (type == "keymap")
+        check_keymap(it->second);
+      else if (type == "phrase")
+        check_phrase(it->second);
+      else if (type == "hook")
+        check_hook(it->second);
+      else if (type == "algebra")
+        check_algebra(it->second);
+    }
+  }
+
+ private:
+  void check_files(const Files& files) {
+    auto it = manifest.maps.find("files");
+    if (it == manifest.maps.end()) {
+      errors.push_back(u8"files 应是「文件名: SHA-256」的映射");
+      return;
+    }
+    const auto& listed = it->second;
+    const std::string type = manifest.str("type");
+    for (const auto& kv : files) {
+      const std::string& name = kv.first;
+      auto hash = listed.find(name);
+      if (forbidden_extensions().count(lower(path_extension(name))) && !(type == "hook" && name == "hook.lua"))
+        errors.push_back(name + u8"：插件只能带数据，不能带脚本或可执行文件");
+      else if (hash != listed.end()) {
+        if (lower(hash->second) != sha256(kv.second))
+          errors.push_back(name + u8" 的 SHA-256 和 manifest 不符");
+      } else {
+        errors.push_back(name + u8" 不在 manifest 的 files 里");
+      }
+    }
+    for (const auto& kv : listed)
+      if (!files.count(kv.first))
+        errors.push_back(u8"manifest 的 files 里有 " + kv.first + u8"，但插件里没有这个文件");
+  }
+
+  void check_shuangpin(const std::string& data, const Syllables* syllables) {
+    bool semicolon = false;
+    const std::string sv = manifest.str("semicolon", "false");
+    if (manifest.get("semicolon") == nullptr || sv == "false")
+      semicolon = false;
+    else if (sv == "true")
+      semicolon = true;
+    else
+      errors.push_back(u8"semicolon 只能是 true 或 false，现在是 " + sv);
+    if (manifest.has("keymap") && !manifest.maps.count("keymap"))
+      errors.push_back(u8"keymap 应是映射");
+    std::vector<std::string> unreachable;
+    if (manifest.has("unreachable")) {
+      auto it = manifest.lists.find("unreachable");
+      if (it != manifest.lists.end())
+        unreachable = it->second;
+      else
+        errors.push_back(u8"unreachable 应是列表");
+    }
+    std::map<std::string, std::string> table;
+    bool uses_semicolon = false;
+    auto key_char = [](char c) { return (c >= 'a' && c <= 'z') || c == ';'; };
+    const auto lines = text_lines(data, "keys.tsv", &errors);
+    for (size_t index = 0; index < lines.size(); ++index) {
+      const std::string n = std::to_string(index + 1);
+      const auto parts = split(lines[index], '\t');
+      if (parts.size() != 2) {
+        errors.push_back(u8"keys.tsv 第 " + n + u8" 行：应为「两个键<Tab>音节」");
+        continue;
+      }
+      const std::string& keys = parts[0];
+      const std::string& syllable = parts[1];
+      if (keys.size() != 2 || !key_char(keys[0]) || !key_char(keys[1])) {
+        errors.push_back(u8"keys.tsv 第 " + n + u8" 行：键只能是两个 a–z 或 ;，现在是 " + keys);
+        continue;
+      }
+      if (keys[0] == ';') {
+        errors.push_back(u8"keys.tsv 第 " + n + u8" 行：" + keys +
+                         u8" 和 Nova 保留的键冲突（; 开头是选第一个候选）");
+        continue;
+      }
+      if (keys[1] == ';') {
+        uses_semicolon = true;
+        if (!semicolon)
+          errors.push_back(u8"keys.tsv 第 " + n + u8" 行：用到了 ; 键，manifest 里要写 semicolon: true");
+      }
+      if (syllables && !syllables->count(syllable)) {
+        errors.push_back(u8"keys.tsv 第 " + n + u8" 行：" + syllable + u8" 不是 Nova 的音节（ü 写成 v）");
+        continue;
+      }
+      auto old = table.find(keys);
+      if (old != table.end()) {
+        errors.push_back(u8"keys.tsv 第 " + n + u8" 行：" + keys + u8" 重复（已经是 " + old->second + u8"）");
+        continue;
+      }
+      table[keys] = syllable;
+    }
+    if (semicolon && !uses_semicolon)
+      errors.push_back(u8"semicolon: true，但 keys.tsv 里没有用到 ; 键");
+    if (!syllables) {
+      warnings.push_back(u8"没有音节表，没查覆盖");
+      return;
+    }
+    // 覆盖：Nova 内部的每个自然码编码都要打得出。lo 和 luo 在自然码里都是 lo，有一个就行。
+    std::set<std::string> reached;
+    for (const auto& kv : table) {
+      auto it = syllables->find(kv.second);
+      if (it != syllables->end())
+        reached.insert(it->second);
+    }
+    std::vector<std::string> missing;  // syllables 是有序的 map，和 Swift 的 sorted() 一样按字节排
+    for (const auto& kv : *syllables)
+      if (!reached.count(kv.second))
+        missing.push_back(kv.first);
+    auto contains = [](const std::vector<std::string>& v, const std::string& s) {
+      return std::find(v.begin(), v.end(), s) != v.end();
+    };
+    for (const auto& s : unreachable) {
+      if (!syllables->count(s))
+        errors.push_back(u8"unreachable 里的 " + s + u8" 不是 Nova 的音节");
+      else if (!contains(missing, s))
+        errors.push_back(u8"unreachable 里的 " + s + u8" 其实打得出，删掉它");
+    }
+    std::vector<std::string> really, declared;
+    for (const auto& s : missing)
+      (contains(unreachable, s) ? declared : really).push_back(s);
+    if (!really.empty())
+      errors.push_back(u8"打不出这些音节：" + join(really, " "));
+    if (!declared.empty())
+      warnings.push_back(u8"方案本身分不开、打不出的音节：" + join(declared, " "));
+  }
+
+  void check_aux(const std::string& data, const BaseChars* base) {
+    std::unordered_set<uint32_t> table;
+    const auto lines = text_lines(data, "aux.tsv", &errors);
+    for (size_t index = 0; index < lines.size(); ++index) {
+      const std::string n = std::to_string(index + 1);
+      const auto parts = split(lines[index], '\t');
+      const auto chars = parts.size() == 2 ? scalars(parts[0]) : std::vector<uint32_t>();
+      if (parts.size() != 2 || chars.size() != 1) {
+        errors.push_back(u8"aux.tsv 第 " + n + u8" 行：应为「一个字<Tab>辅助码[,辅助码…]」");
+        continue;
+      }
+      std::vector<std::string> bad;
+      for (const auto& code : split(parts[1], ',')) {
+        bool ok = code.size() == 2;
+        for (char c : code)
+          ok = ok && c >= 'a' && c <= 'z';
+        if (!ok)
+          bad.push_back(code);
+      }
+      if (!bad.empty()) {
+        errors.push_back(u8"aux.tsv 第 " + n + u8" 行：辅助码要是两个小写字母，" + join(bad, ",") + u8" 不是");
+        continue;
+      }
+      if (!table.insert(chars[0]).second)
+        errors.push_back(u8"aux.tsv 第 " + n + u8" 行：" + parts[0] + u8" 重复");
+    }
+    if (!base) {
+      warnings.push_back(u8"没有词条表，没查覆盖率");
+      return;
+    }
+    long long total = 0, covered = 0;
+    for (const auto& kv : base->occurrences) {
+      total += kv.second;
+      if (table.count(kv.first))
+        covered += kv.second;
+    }
+    const double share = total > 0 ? double(covered) / double(total) : 0;
+    char percent[32];
+    std::snprintf(percent, sizeof(percent), "%.2f%%", share * 100);
+    if (share < kAuxCoverage)
+      errors.push_back(u8"只覆盖词库里 " + std::string(percent) + u8" 的字（要 99% 以上）");
+    else
+      warnings.push_back(u8"覆盖词库里 " + std::string(percent) + u8" 的字");
+    std::vector<std::pair<uint32_t, long long>> top;
+    for (const auto& kv : base->frequency)
+      if (!table.count(kv.first))
+        top.push_back(kv);
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) {
+      return a.second != b.second ? a.second > b.second : a.first < b.first;
+    });
+    if (top.size() > 20)
+      top.resize(20);
+    std::string chars;
+    for (const auto& kv : top)
+      chars += encode(kv.first);
+    if (!chars.empty())
+      warnings.push_back(u8"缺码的常用字：" + chars);
+  }
+
+  void check_table(const std::string& data) {
+    const std::string max_len_raw = manifest.str("max_code_len", "4");
+    int max_len = 4;
+    if (max_len_raw.size() == 1 && max_len_raw[0] >= '1' && max_len_raw[0] <= '6') {
+      max_len = max_len_raw[0] - '0';
+    } else {
+      errors.push_back(u8"max_code_len 应为 1–6 的整数，现在是 " + max_len_raw);
+    }
+    std::string alphabet = manifest.str("alphabet", "abcdefghijklmnopqrstuvwxy");
+    bool alpha_ok = !alphabet.empty();
+    for (char c : alphabet)
+      alpha_ok = alpha_ok && c >= 'a' && c <= 'z';
+    if (!alpha_ok) {
+      errors.push_back(u8"alphabet 应为非空小写字母，现在是 " + alphabet);
+      alphabet = "abcdefghijklmnopqrstuvwxy";
+    }
+    bool alpha_set[256] = {};
+    for (unsigned char c : alphabet)
+      alpha_set[c] = true;
+    const std::string delimiter = manifest.str("delimiter", ";");
+    if (delimiter.size() != 1 || alpha_set[(unsigned char)delimiter[0]] ||
+        (unsigned char)delimiter[0] < 33 || (unsigned char)delimiter[0] > 126) {
+      errors.push_back(u8"delimiter 应为不在 alphabet 里的单个 ASCII 符号，现在是 " + delimiter);
+    }
+    int count = 0, bad_lines = 0;
+    const auto lines = text_lines(data, "table.tsv", &errors);
+    for (size_t index = 0; index < lines.size(); ++index) {
+      if (lines[index].empty())
+        continue;
+      const std::string n = std::to_string(index + 1);
+      const auto parts = split(lines[index], '\t');
+      if (parts.size() != 2 || parts[0].empty() || parts[1].empty()) {
+        if (++bad_lines <= 5)
+          errors.push_back(u8"table.tsv 第 " + n + u8" 行：应为「编码<Tab>字词」");
+        continue;
+      }
+      const std::string& code = parts[0];
+      bool ok = (int)code.size() <= max_len;
+      for (unsigned char c : code)
+        ok = ok && alpha_set[c];
+      if (!ok) {
+        if (++bad_lines <= 5)
+          errors.push_back(u8"table.tsv 第 " + n + u8" 行：编码 " + code + u8" 超出长度或字母表");
+        continue;
+      }
+      ++count;
+    }
+    if (bad_lines > 5)
+      errors.push_back(u8"table.tsv 另有 " + std::to_string(bad_lines - 5) + u8" 行格式不对");
+    if (count < 100)
+      errors.push_back(u8"table.tsv 词条太少（" + std::to_string(count) + u8" 条，至少 100 条）");
+  }
+
+  void check_dict(const std::string& data, const Syllables* syllables) {
+    int count = 0, bad_lines = 0, unknown_syl = 0;
+    const auto lines = text_lines(data, "words.tsv", &errors);
+    for (size_t index = 0; index < lines.size(); ++index) {
+      const std::string& line = lines[index];
+      if (line.empty() || line[0] == '#')
+        continue;
+      const std::string n = std::to_string(index + 1);
+      const auto parts = split(line, '\t');
+      if ((parts.size() != 2 && parts.size() != 3) || parts[0].empty() || parts[1].empty()) {
+        if (++bad_lines <= 5)
+          errors.push_back(u8"words.tsv 第 " + n + u8" 行：应为「词<Tab>空格分隔拼音[<Tab>权重]」");
+        continue;
+      }
+      if (parts.size() == 3 && !parts[2].empty()) {
+        bool num_ok = true;
+        for (char c : parts[2])
+          num_ok = num_ok && c >= '0' && c <= '9';
+        if (!num_ok) {
+          if (++bad_lines <= 5)
+            errors.push_back(u8"words.tsv 第 " + n + u8" 行：权重应为非负整数，现在是 " + parts[2]);
+          continue;
+        }
+      }
+      const auto syls = split(parts[1], ' ');
+      bool syl_ok = !syls.empty();
+      for (const auto& s : syls) {
+        if (s.empty())
+          syl_ok = false;
+        for (char c : s)
+          syl_ok = syl_ok && c >= 'a' && c <= 'z';
+      }
+      if (!syl_ok) {
+        if (++bad_lines <= 5)
+          errors.push_back(u8"words.tsv 第 " + n + u8" 行：拼音应为空格分隔的小写字母，现在是 " + parts[1]);
+        continue;
+      }
+      const size_t char_count = scalars(parts[0]).size();
+      if (syls.size() != char_count) {
+        if (++bad_lines <= 5)
+          errors.push_back(u8"words.tsv 第 " + n + u8" 行：字数（" + std::to_string(char_count) +
+                           u8"）和音节数（" + std::to_string(syls.size()) + u8"）不符：" + parts[0]);
+        continue;
+      }
+      if (syllables) {
+        bool miss = false;
+        for (const auto& s : syls)
+          if (!syllables->count(s))
+            miss = true;
+        if (miss)
+          ++unknown_syl;
+      }
+      ++count;
+    }
+    if (bad_lines > 5)
+      errors.push_back(u8"words.tsv 另有 " + std::to_string(bad_lines - 5) + u8" 行格式不对");
+    if (count == 0)
+      errors.push_back(u8"words.tsv 没有有效词条");
+    if (unknown_syl > 0)
+      warnings.push_back(u8"有 " + std::to_string(unknown_syl) + u8" 条含非标准音节，加载时会跳过");
+  }
+
+  void check_theme(const std::string& data) {
+    const size_t before = errors.size();
+    const auto lines = text_lines(data, "theme.yaml", &errors);
+    if (errors.size() > before)
+      return;
+    bool has_content = false;
+    bool has_name = false;
+    for (const auto& line : lines) {
+      const std::string s = trim(detail::strip_comment(line));
+      if (s.empty())
+        continue;
+      has_content = true;
+      const size_t colon = s.find(':');
+      if (colon != std::string::npos && detail::scalar(s.substr(0, colon)) == "name")
+        has_name = true;
+    }
+    if (!has_content) {
+      errors.push_back(u8"theme.yaml 为空");
+      return;
+    }
+    if (!has_name)
+      errors.push_back(u8"theme.yaml 缺少 name:");
+  }
+
+  void check_keymap(const std::string& data) {
+    const size_t before = errors.size();
+    const auto lines = text_lines(data, "keys.yaml", &errors);
+    if (errors.size() > before)
+      return;
+    bool has_content = false;
+    for (const auto& line : lines) {
+      if (!trim(detail::strip_comment(line)).empty()) {
+        has_content = true;
+        break;
+      }
+    }
+    if (!has_content)
+      errors.push_back(u8"keys.yaml 为空");
+  }
+
+  void check_phrase(const std::string& data) {
+    int count = 0, bad_lines = 0;
+    const auto lines = text_lines(data, "phrases.tsv", &errors);
+    for (size_t index = 0; index < lines.size(); ++index) {
+      const std::string& line = lines[index];
+      if (line.empty() || line[0] == '#')
+        continue;
+      const std::string n = std::to_string(index + 1);
+      const auto parts = split(line, '\t');
+      if (parts.size() != 2 || parts[0].empty() || parts[1].empty()) {
+        if (++bad_lines <= 5)
+          errors.push_back(u8"phrases.tsv 第 " + n + u8" 行：应为「短语<Tab>编码」");
+        continue;
+      }
+      const std::string& code = parts[1];
+      bool ok = true;
+      for (char c : code)
+        ok = ok && c >= 'a' && c <= 'z';
+      if (!ok) {
+        if (++bad_lines <= 5)
+          errors.push_back(u8"phrases.tsv 第 " + n + u8" 行：编码应为小写英文字母，现在是 " + code);
+        continue;
+      }
+      ++count;
+    }
+    if (bad_lines > 5)
+      errors.push_back(u8"phrases.tsv 另有 " + std::to_string(bad_lines - 5) + u8" 行格式不对");
+    if (count == 0)
+      errors.push_back(u8"phrases.tsv 没有有效词条");
+  }
+
+  void check_algebra(const std::string& data) {
+    int count = 0, bad_lines = 0;
+    const auto lines = text_lines(data, "rules.tsv", &errors);
+    for (size_t index = 0; index < lines.size(); ++index) {
+      const std::string& line = lines[index];
+      if (line.empty() || line[0] == '#')
+        continue;
+      const std::string n = std::to_string(index + 1);
+      const auto parts = split(line, '\t');
+      if ((parts.size() != 3 && parts.size() != 4) || parts[0].empty() || parts[1].empty() || parts[2].empty()) {
+        if (++bad_lines <= 5)
+          errors.push_back(u8"rules.tsv 第 " + n + u8" 行：应为「类型<Tab>原拼写<Tab>目标拼写[<Tab>代价]」");
+        continue;
+      }
+      const std::string& kind = parts[0];
+      const std::string& src = parts[1];
+      const std::string& dst = parts[2];
+      if (kind != "initial" && kind != "final" && kind != "syllable") {
+        if (++bad_lines <= 5)
+          errors.push_back(u8"rules.tsv 第 " + n + u8" 行：类型应为 initial、final 或 syllable，现在是 " + kind);
+        continue;
+      }
+      auto is_lower_ascii = [](const std::string& s) {
+        if (s.empty())
+          return false;
+        for (char c : s)
+          if (c < 'a' || c > 'z')
+            return false;
+        return true;
+      };
+      if (!is_lower_ascii(src) || !is_lower_ascii(dst)) {
+        if (++bad_lines <= 5)
+          errors.push_back(u8"rules.tsv 第 " + n + u8" 行：拼写应为小写英文字母，现在是 " + src + " -> " + dst);
+        continue;
+      }
+      if (parts.size() == 4 && !parts[3].empty()) {
+        const std::string& cost_str = parts[3];
+        int dots = 0;
+        bool num_ok = !cost_str.empty() && cost_str.front() != '.' && cost_str.back() != '.';
+        for (char c : cost_str) {
+          if (c == '.') {
+            if (++dots > 1) {
+              num_ok = false;
+              break;
+            }
+          } else if (c < '0' || c > '9') {
+            num_ok = false;
+            break;
+          }
+        }
+        bool pos = false;
+        if (num_ok) {
+          for (char c : cost_str)
+            if (c >= '1' && c <= '9')
+              pos = true;
+        }
+        if (!num_ok || !pos) {
+          if (++bad_lines <= 5)
+            errors.push_back(u8"rules.tsv 第 " + n + u8" 行：代价应为正数，现在是 " + cost_str);
+          continue;
+        }
+      }
+      ++count;
+    }
+    if (bad_lines > 5)
+      errors.push_back(u8"rules.tsv 另有 " + std::to_string(bad_lines - 5) + u8" 行格式不对");
+    if (count == 0)
+      errors.push_back(u8"rules.tsv 没有有效规则");
+  }
+
+  static std::string strip_lua_comments_and_strings(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    const size_t n = text.size();
+    size_t i = 0;
+    while (i < n) {
+      const char c = text[i];
+      if (c == '-' && i + 1 < n && text[i + 1] == '-') {
+        const size_t j = i + 2;
+        if (j < n && text[j] == '[') {
+          size_t k = j + 1;
+          while (k < n && text[k] == '=')
+            ++k;
+          if (k < n && text[k] == '[') {
+            const size_t eq = k - (j + 1);
+            i = k + 1;
+            while (i < n) {
+              if (text[i] == ']') {
+                size_t m = i + 1;
+                while (m < n && m - (i + 1) < eq && text[m] == '=')
+                  ++m;
+                if (m - (i + 1) == eq && m < n && text[m] == ']') {
+                  i = m + 1;
+                  break;
+                }
+              }
+              ++i;
+            }
+            out += ' ';
+            continue;
+          }
+        }
+        i += 2;
+        while (i < n && text[i] != '\n')
+          ++i;
+        out += ' ';
+      } else if (c == '[') {
+        size_t k = i + 1;
+        while (k < n && text[k] == '=')
+          ++k;
+        if (k < n && text[k] == '[') {
+          const size_t eq = k - (i + 1);
+          i = k + 1;
+          while (i < n) {
+            if (text[i] == ']') {
+              size_t m = i + 1;
+              while (m < n && m - (i + 1) < eq && text[m] == '=')
+                ++m;
+              if (m - (i + 1) == eq && m < n && text[m] == ']') {
+                i = m + 1;
+                break;
+              }
+            }
+            ++i;
+          }
+          out += ' ';
+          continue;
+        }
+        out += c;
+        ++i;
+      } else if (c == '"' || c == '\'') {
+        const char q = c;
+        ++i;
+        while (i < n) {
+          if (text[i] == '\\') {
+            i += 2;
+          } else if (text[i] == q) {
+            ++i;
+            break;
+          } else {
+            ++i;
+          }
+        }
+        out += ' ';
+      } else {
+        out += c;
+        ++i;
+      }
+    }
+    return out;
+  }
+
+  static bool has_lua_global_ref(const std::string& stripped, const char* ident, char next_char) {
+    auto is_ident = [](unsigned char c) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    auto is_ws = [](unsigned char c) {
+      return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+    };
+    const size_t len = std::strlen(ident);
+    size_t pos = 0;
+    while ((pos = stripped.find(ident, pos)) != std::string::npos) {
+      if (pos == 0 || !is_ident((unsigned char)stripped[pos - 1])) {
+        size_t j = pos + len;
+        while (j < stripped.size() && is_ws((unsigned char)stripped[j]))
+          ++j;
+        if (j < stripped.size() && stripped[j] == next_char)
+          return true;
+      }
+      pos += len;
+    }
+    return false;
+  }
+
+  void check_hook(const std::string& data) {
+    if (!valid_utf8(data)) {
+      errors.push_back(u8"hook.lua 不是 UTF-8");
+      return;
+    }
+    std::string text = starts_with(data, "\xEF\xBB\xBF") ? data.substr(3) : data;
+    const std::string stripped = strip_lua_comments_and_strings(text);
+    bool has_code = false;
+    for (char c : stripped) {
+      if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\v' && c != '\f') {
+        has_code = true;
+        break;
+      }
+    }
+    if (!has_code) {
+      errors.push_back(u8"hook.lua 为空");
+      return;
+    }
+    struct Rule {
+      const char* label;
+      const char* ident;
+      char next_char;
+    };
+    static const Rule rules[] = {
+        {"os.", "os", '.'},
+        {"io.", "io", '.'},
+        {"package.", "package", '.'},
+        {"require(", "require", '('},
+        {"dofile(", "dofile", '('},
+        {"loadfile(", "loadfile", '('},
+        {"debug.", "debug", '.'},
+    };
+    for (const auto& r : rules) {
+      if (has_lua_global_ref(stripped, r.ident, r.next_char))
+        errors.push_back(std::string(u8"hook.lua 禁止使用沙盒外全局符号：") + r.label);
+    }
+  }
+};
+
+// MARK: - 插件
+
+struct Plugin {
+  std::string id;
+  std::string type;
+  std::string name;
+  std::string version;
+  std::string author;
+  std::string license;
+  std::string homepage;
+  std::string source;
+  std::string description;  // 设置里名字后面的一句说明（可选）
+  std::string label;        // 辅助码插件生成词库时写在文件头里的名字（可选，没有时用 name）
+  fs::path dir;
+  bool builtin = false;
+  bool overrides = false;  // 用户插件，id 和某个内置插件相同（盖住了它）
+  std::vector<std::string> problems;  // 不能用的原因。非空时不出现在输入方式、辅助码的选项里
+
+  bool usable() const { return problems.empty(); }
+  // 列表里的唯一键：同 id 的内置、用户插件可能同时列出（用户的有问题时）。
+  std::string key() const { return (builtin ? "builtin/" : "user/") + id; }
+  std::string type_name() const {
+    if (type == "shuangpin")
+      return u8"双拼方案";
+    if (type == "aux")
+      return u8"辅助码";
+    if (type == "table")
+      return u8"形码方案";
+    if (type == "dict")
+      return u8"词库";
+    if (type == "theme")
+      return u8"主题";
+    if (type == "keymap")
+      return u8"键位映射";
+    if (type == "phrase")
+      return u8"短语";
+    if (type == "hook")
+      return u8"Lua 钩子";
+    if (type == "algebra")
+      return u8"规则";
+    return type;
+  }
+};
+
+// 内置插件的排列顺序；其余的（用户导入的）按名字排在后面。
+inline const std::vector<std::string>& builtin_order() {
+  static const std::vector<std::string> v = {
+      "zrm",     "flypy",   "mspy",    "sogou",     "abc",        "shouda",      "ziguang",
+      "pyjj",    "guobiao", "lantian", "daniu",     "wubi86",     "aux-zrm",     "aux-flypy",
+      "aux-moqi", "aux-hanxin", "aux-tiger", "aux-wubi", "aux-shouyou", "aux-shyplus", "aux-wx"};
+  return v;
+}
+
+struct Folder {
+  Files files;
+  std::optional<std::string> manifest;
+  std::vector<std::string> errors;
+};
+
+// 文件夹里的文件（不含 manifest.yaml）。子文件夹、链接算错误。
+inline Folder read_folder(const fs::path& dir) {
+  Folder out;
+  std::error_code ec;
+  std::vector<std::pair<std::string, fs::path>> entries;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+    entries.emplace_back(u8name(it->path()), it->path());
+  std::sort(entries.begin(), entries.end());
+  for (const auto& e : entries) {
+    const std::string& name = e.first;
+    if (ignored_name(name) || name == "manifest.yaml")
+      continue;
+    std::error_code sec;
+    if (fs::symlink_status(e.second, sec).type() != fs::file_type::regular) {
+      out.errors.push_back(name + u8"：插件里只能有普通文件，不能有文件夹或链接");
+      continue;
+    }
+    std::string data;
+    if (read_file(e.second, &data))
+      out.files[name] = std::move(data);
+    else
+      out.errors.push_back(name + u8" 读不出来");
+  }
+  const fs::path mpath = dir / "manifest.yaml";
+  std::error_code sec;
+  if (fs::symlink_status(mpath, sec).type() == fs::file_type::regular) {
+    std::string text;
+    if (read_file(mpath, &text) && valid_utf8(text))
+      out.manifest = text;
+  }
+  return out;
+}
+
+inline Plugin make_plugin(const std::string& folder, const fs::path& dir, bool builtin, const Check& check,
+                          const std::vector<std::string>& read_errors) {
+  const Manifest& m = check.manifest;
+  Plugin p;
+  p.id = folder;
+  p.type = m.str("type");
+  p.name = m.str("name", folder);
+  p.version = m.str("version");
+  p.author = m.str("author");
+  p.license = m.str("license");
+  p.homepage = m.str("homepage");
+  p.source = m.str("source");
+  p.description = m.str("description");
+  p.label = m.get("label") ? m.str("label") : m.str("name", folder);
+  p.dir = dir;
+  p.builtin = builtin;
+  p.problems = read_errors;
+  p.problems.insert(p.problems.end(), check.errors.begin(), check.errors.end());
+  return p;
+}
+
+// 一个插件文件夹（只核对文件和 SHA-256，不查覆盖率）。没有 manifest.yaml 时返回空。
+inline std::optional<Plugin> load_plugin(const fs::path& dir, bool builtin) {
+  const std::string folder = u8name(dir);
+  Folder f = read_folder(dir);
+  if (!f.manifest)
+    return std::nullopt;
+  const Check check(f.files, *f.manifest, &folder, nullptr, nullptr);
+  return make_plugin(folder, dir, builtin, check, f.errors);
+}
+
+// 列出 builtin、user 两个目录下的插件，用户的盖住同 id 的内置。只核对文件和 SHA-256，不查覆盖率。
+inline std::vector<Plugin> scan(const fs::path& builtin, const fs::path& user) {
+  std::map<std::string, Plugin> by_id;
+  for (int pass = 0; pass < 2; ++pass) {
+    const fs::path& root = pass == 0 ? builtin : user;
+    const bool is_builtin = pass == 0;
+    if (root.empty())
+      continue;
+    std::error_code ec;
+    std::vector<std::pair<std::string, fs::path>> names;
+    for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
+      names.emplace_back(u8name(it->path()), it->path());
+    std::sort(names.begin(), names.end());
+    for (const auto& n : names) {
+      if (starts_with(n.first, "."))
+        continue;
+      std::error_code dec;
+      if (!fs::is_directory(n.second, dec))
+        continue;
+      auto plugin = load_plugin(n.second, is_builtin);
+      if (!plugin)
+        continue;
+      auto old = by_id.find(n.first);
+      if (!is_builtin && old != by_id.end() && old->second.builtin) {
+        // 内置插件改不了类型：同 id 不同类型的用户插件不用。
+        if (old->second.type != plugin->type)
+          plugin->problems.push_back(u8"和内置的「" + old->second.name + u8"」同 id，类型却不同");
+        plugin->overrides = true;
+        // 有问题的用户插件不盖住内置的，两个都列出来，用户的显示问题。
+        if (!plugin->usable()) {
+          by_id["user/" + n.first] = *plugin;
+          continue;
+        }
+      }
+      by_id[n.first] = *plugin;
+    }
+  }
+  std::vector<Plugin> out;
+  for (auto& kv : by_id)
+    out.push_back(std::move(kv.second));
+  const auto& order = builtin_order();
+  auto rank = [&](const std::string& id) {
+    auto it = std::find(order.begin(), order.end(), id);
+    return it == order.end() ? order.size() + 1 : size_t(it - order.begin());
+  };
+  std::sort(out.begin(), out.end(), [&](const Plugin& a, const Plugin& b) {
+    const size_t ia = rank(a.id), ib = rank(b.id);
+    if (ia != ib)
+      return ia < ib;
+    if (a.name != b.name)
+      return a.name < b.name;
+    return a.id < b.id;
+  });
+  return out;
+}
+
+// 能用的那份插件（用户的优先，有问题时退回内置的），没有就是空。服务按它找选中双拼方案的文件夹。
+inline std::optional<Plugin> find_usable(const fs::path& builtin, const fs::path& user, const std::string& id,
+                                         const std::string& type) {
+  if (!valid_id(id))
+    return std::nullopt;
+  std::optional<Plugin> b;
+  std::error_code ec;
+  if (!builtin.empty() && fs::is_directory(builtin / fs::u8path(id), ec))
+    b = load_plugin(builtin / fs::u8path(id), true);
+  if (!user.empty() && fs::is_directory(user / fs::u8path(id), ec)) {
+    auto u = load_plugin(user / fs::u8path(id), false);
+    if (u && b && b->type != u->type)
+      u->problems.push_back(u8"和内置的「" + b->name + u8"」同 id，类型却不同");
+    if (u && u->usable() && u->type == type)
+      return u;
+  }
+  if (b && b->usable() && b->type == type)
+    return b;
+  return std::nullopt;
+}
+
+// MARK: - 导入
+
+struct ImportResult {
+  bool ok = false;
+  std::vector<std::string> problems;  // 校验没通过的原因（ok 为假时）
+  std::string failure;                // 校验通过了但没装上（写文件失败）
+  Plugin plugin;
+  std::vector<std::string> warnings;
+
+  std::string message() const { return failure.empty() ? join(problems, "\n") : failure; }
+};
+
+// 解开后的根：manifest.yaml 在根上；Finder「压缩」出来的 zip 外面多一层同名文件夹，也认。
+inline fs::path plugin_root(const fs::path& dir) {
+  std::error_code ec;
+  if (fs::exists(dir / "manifest.yaml", ec))
+    return dir;
+  std::vector<fs::path> names;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+    if (!ignored_name(u8name(it->path())))
+      names.push_back(it->path());
+  if (names.size() == 1 && fs::exists(names[0] / "manifest.yaml", ec))
+    return names[0];
+  return dir;
+}
+
+inline std::string random_suffix() {
+  std::random_device rd;
+  std::mt19937_64 gen(((uint64_t)rd() << 32) ^ rd());
+  char buf[24];
+  std::snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)gen());
+  return buf;
+}
+
+// 校验一个解开的插件文件夹，通过后放进 user 目录。builtins：已有的内置插件（同 id 不同类型的不收）。
+// base：辅助码插件才调，算覆盖率用（读约 39 MB 的词条表）。
+inline ImportResult install_folder(const fs::path& root,
+                                   const fs::path& user,
+                                   const std::vector<Plugin>& builtins,
+                                   const Syllables* syllables,
+                                   const std::function<std::optional<BaseChars>()>& base,
+                                   const std::string& nova_version = kNovaVersion) {
+  ImportResult r;
+  Folder f = read_folder(root);
+  if (!f.manifest) {
+    r.problems = f.errors;
+    r.problems.push_back(u8"没有 manifest.yaml");
+    return r;
+  }
+  std::vector<std::string> ignore;
+  std::optional<BaseChars> chars;
+  if (parse_manifest(*f.manifest, &ignore).str("type") == "aux" && base)
+    chars = base();
+  const Check check(f.files, *f.manifest, nullptr, syllables, chars ? &*chars : nullptr, nova_version);
+  r.problems = f.errors;
+  r.problems.insert(r.problems.end(), check.errors.begin(), check.errors.end());
+  const std::string id = check.manifest.str("id");
+  for (const auto& old : builtins)
+    if (old.builtin && old.id == id && old.type != check.manifest.str("type")) {
+      r.problems.push_back(u8"和内置的「" + old.name + u8"」同 id，类型却不同");
+      break;
+    }
+  if (!r.problems.empty())
+    return r;
+
+  // 先写到同一目录下的临时文件夹，再换上去：中途失败不会留下半个插件。
+  std::error_code ec;
+  fs::create_directories(user, ec);
+  const fs::path staging = user / (".importing-" + random_suffix());
+  fs::create_directories(staging, ec);
+  bool written = !ec && write_file(staging / "manifest.yaml", *f.manifest);
+  for (const auto& kv : f.files)
+    written = written && write_file(staging / fs::u8path(kv.first), kv.second);
+  const fs::path target = user / fs::u8path(id);
+  if (written) {
+    fs::remove_all(target, ec);
+    ec.clear();
+    fs::rename(staging, target, ec);
+    written = !ec;
+  }
+  if (!written) {
+    std::error_code ignored;
+    fs::remove_all(staging, ignored);
+    r.failure = u8"写入插件失败：" + (ec ? ec.message() : std::string(u8"写不进文件"));
+    return r;
+  }
+  auto installed = load_plugin(target, false);
+  if (!installed) {
+    r.failure = u8"装好后读不出插件 " + id;
+    return r;
+  }
+  r.ok = true;
+  r.plugin = *installed;
+  r.warnings = check.warnings;
+  return r;
+}
+
+// MARK: - 开关
+
+// 默认开的内置插件：原来就有的四种双拼和三种辅助码。后加的内置方案默认关，在「插件」页打开。
+inline bool default_on(const std::string& id) {
+  static const std::set<std::string> v = {"zrm", "flypy", "mspy", "sogou", "aux-zrm", "aux-flypy", "aux-moqi"};
+  return v.count(id) > 0;
+}
+
+// 只记用户动过的（choices），没动过的：内置插件按 default_on，导入的插件默认开。
+inline bool is_enabled(const std::map<std::string, bool>& choices, const std::string& id, bool builtin) {
+  auto it = choices.find(id);
+  if (it != choices.end())
+    return it->second;
+  return builtin ? default_on(id) : true;
+}
+
+}  // namespace nova_plugins

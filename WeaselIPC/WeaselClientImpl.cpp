@@ -1,6 +1,7 @@
 ﻿#include "stdafx.h"
 #include "WeaselClientImpl.h"
 #include <StringAlgorithm.hpp>
+#include <NovaDiagLog.h>
 
 using namespace weasel;
 
@@ -203,10 +204,22 @@ bool ClientImpl::_WriteClientInfo() {
 LRESULT ClientImpl::_SendMessage(WEASEL_IPC_COMMAND Msg,
                                  DWORD wParam,
                                  DWORD lParam) {
+  // Nova (nova-windows#18): this runs on the typing app's UI thread. Slow
+  // replies and give-ups (PipeChannel's kClientTimeoutMs) go to nova_ui.log.
+  const ULONGLONG start = ::GetTickCount64();
   try {
     PipeMessage req{Msg, wParam, lParam};
-    return channel.Transact(req);
-  } catch (DWORD /* ex */) {
+    const LRESULT r = channel.Transact(req);
+    const ULONGLONG took = ::GetTickCount64() - start;
+    if (took > 1000)
+      nova_diag::Write(nova_diag::Format("ipc client: request %d took %llu ms",
+                                         (int)Msg, took));
+    return r;
+  } catch (DWORD ex) {
+    if (ex == ERROR_TIMEOUT || ex == ERROR_PIPE_BUSY)
+      nova_diag::Write(nova_diag::Format(
+          "ipc client: request %d gave up after %llu ms (error %lu)", (int)Msg,
+          ::GetTickCount64() - start, ex));
     return 0;
   }
 }

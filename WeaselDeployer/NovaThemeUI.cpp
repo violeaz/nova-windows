@@ -1,7 +1,10 @@
 #include "stdafx.h"
 #include "NovaThemeUI.h"
 
+#include <NovaOptions.h>
+#include <NovaPlugins.h>
 #include <NovaTheme.h>
+#include <WeaselUtility.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <d2d1.h>
@@ -105,22 +108,57 @@ std::vector<Entry> scan(bool with_user) {
   const std::string user8 = nova_theme::utf8(user);
   NovaUIThemeList* list = nova_ui_theme_list(
       shared8.c_str(), with_user ? user8.c_str() : nullptr);
-  if (!list)
-    return out;
-  int count = 0;
-  const NovaUIThemeEntry* entries = nova_ui_theme_list_entries(list, &count);
-  for (int i = 0; entries && i < count; ++i) {
-    Entry e;
-    e.id = nova_theme::wide(entries[i].id);
-    e.name = nova_theme::wide(entries[i].name);
-    if (e.name.empty())
-      e.name = e.id;
-    e.dark = std::string(entries[i].appearance ? entries[i].appearance : "") !=
-             "light";
-    e.user = entries[i].user != 0;
-    out.push_back(e);
+  if (list) {
+    int count = 0;
+    const NovaUIThemeEntry* entries = nova_ui_theme_list_entries(list, &count);
+    for (int i = 0; entries && i < count; ++i) {
+      Entry e;
+      e.id = nova_theme::wide(entries[i].id);
+      e.name = nova_theme::wide(entries[i].name);
+      if (e.name.empty())
+        e.name = e.id;
+      e.dark =
+          std::string(entries[i].appearance ? entries[i].appearance : "") !=
+          "light";
+      e.user = entries[i].user != 0;
+      out.push_back(e);
+    }
+    nova_ui_theme_list_free(list);
   }
-  nova_ui_theme_list_free(list);
+  if (with_user) {
+    std::set<std::wstring> seen;
+    for (const Entry& e : out)
+      seen.insert(e.id);
+    std::map<std::string, bool> enabled_map;
+    for (const auto& kv : nova::plugin_choices())
+      enabled_map[wtou8(kv.first)] = kv.second;
+    const auto builtin = WeaselSharedDataPath() / L"plugins";
+    const auto user_plugins = WeaselUserDataPath() / L"plugins";
+    for (const auto& p : nova_plugins::scan(builtin, user_plugins)) {
+      if (p.type != "theme" || !p.usable() ||
+          !nova_plugins::is_enabled(enabled_map, p.id, p.builtin))
+        continue;
+      const std::wstring id = nova_theme::wide(p.id.c_str());
+      if (seen.count(id))
+        continue;
+      const fs::path yaml = p.dir / L"theme.yaml";
+      NovaUITheme* t = nova_ui_theme_load(nova_theme::utf8(yaml).c_str());
+      if (!t)
+        continue;
+      Entry e;
+      e.id = id;
+      e.name = get(t, "name");
+      if (e.name.empty())
+        e.name = nova_theme::wide(p.name.c_str());
+      if (e.name.empty())
+        e.name = e.id;
+      e.dark = is_dark(t);
+      e.user = false;
+      nova_ui_theme_free(t);
+      out.push_back(e);
+      seen.insert(id);
+    }
+  }
   return out;
 }
 

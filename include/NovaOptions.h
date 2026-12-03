@@ -3,11 +3,17 @@
 // 托盘菜单和语言栏菜单改它；WeaselServer 每建一个会话就把它设给 Rime（RimeWithWeasel.cpp）。
 // 对应 Mac 版 sources/NovaSettings.swift 里的 NovaOptions。
 //
-// 输入方式是 nova.schema.yaml 里那组单选开关：zrm flypy mspy sogou quanpin，顺序一致。
+// 输入方式（NovaLayout）是双拼插件的 id（zrm flypy mspy sogou abc …，见 nova-macos docs/plugins.md）或 quanpin。
+// 服务按它设开关 zrm、quanpin（其余旧单选开关 flypy mspy sogou 一律关）和会话属性 nova_layout、
+// nova_layout_dir、nova_plugins_gen，lua/nova_quanpin.lua 按插件的 keys.tsv 换成自然码。
+// 托盘菜单只列原来的四种双拼和全拼（kLayouts）；别的方案在设置窗口里选。
+// 这个头文件也给 WeaselTSF（输入法 DLL，在别的程序里跑）用，只读写注册表，不扫插件文件夹。
 #include <windows.h>
 #include <cstring>
 #include <iterator>
 #include <string>
+#include <utility>
+#include <vector>
 #include <resource.h>
 #include <WeaselConstants.h>
 
@@ -43,6 +49,9 @@ inline const Toggle kToggles[] = {
     {ID_NOVA_SHUANGPIN_PARTIAL, "shuangpin_partial", L"NovaShuangpinPartial"},
     {ID_NOVA_NEIGHBOR_CORRECTION, "shuangpin_neighbor", L"NovaShuangpinNeighbor"},
     {ID_NOVA_TRANSPOSE_CORRECTION, "shuangpin_transpose", L"NovaShuangpinTranspose"},
+    // 双拼简拼（末尾单打声母当简拼）和始终列出最后一个词的备选（默认关）。
+    {ID_NOVA_SP_ABBREV, "sp_abbrev", L"NovaSpAbbrev"},
+    {ID_NOVA_LAST_ALTS, "last_alts", L"NovaLastAlts"},
     // 全拼补全和模糊音只在全拼下生效，都默认关（没设过就是关）。和 Mac 版 NovaOptions.toggles 同名。
     {ID_NOVA_QUANPIN_PARTIAL, "quanpin_partial", L"NovaQuanpinPartial"},
     {ID_NOVA_FUZZY_ZCS, "fuzzy_zcs", L"NovaFuzzyZcs"},
@@ -78,15 +87,26 @@ inline void set_suggestion_delay_ms(DWORD value) {
 }
 
 // 没设过（或值不认识）就是自然码。
+// 插件 id 的写法：小写字母、数字、- 和 _，最多 64 个（和 include/NovaPlugins.h 的 valid_id 一样）。
+inline bool valid_plugin_id(const std::wstring& id) {
+  if (id.empty() || id.size() > 64)
+    return false;
+  for (wchar_t c : id)
+    if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c == L'_' ||
+          c == L'-'))
+      return false;
+  return true;
+}
+
+// 存着的打法：双拼插件 id 或 quanpin。没设过（或写法不对）就是自然码。插件还在不在、能不能用由
+// 服务和设置窗口查（nova_plugins::find_usable），这里不管。
 inline std::wstring layout() {
-  wchar_t buf[32] = {0};
+  wchar_t buf[80] = {0};
   DWORD len = sizeof(buf);
   if (RegGetValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, L"NovaLayout",
-                   RRF_RT_REG_SZ, NULL, buf, &len) == ERROR_SUCCESS) {
-    for (const auto& l : kLayouts)
-      if (buf == std::wstring(l.key))
-        return buf;
-  }
+                   RRF_RT_REG_SZ, NULL, buf, &len) == ERROR_SUCCESS &&
+      valid_plugin_id(buf))
+    return buf;
   return L"zrm";
 }
 
@@ -129,11 +149,140 @@ inline void set_reg_string(const wchar_t* name, const std::wstring& value) {
                   value.c_str(), (DWORD)((value.size() + 1) * sizeof(wchar_t)));
 }
 
-// 辅助码：zrm flypy moqi，存在 NovaAux，没设过就是自然码。换辅助码要重新编译词库，
-// 由设置窗口（WeaselDeployer /nova，见 WeaselDeployer/NovaAux.cpp）来做，这里只读。
+// 辅助码：辅助码插件的 id（aux-zrm aux-flypy aux-moqi aux-tiger …），存在 NovaAux，没设过就是自然码形码。
+// 1.0.5.4 及以前存的是 zrm flypy moqi，迁移（migrate_plugins）换成 aux- 开头的；没迁移前读到也照样认。
+// 换辅助码要重新编译词库，由设置窗口（WeaselDeployer /nova，见 WeaselDeployer/NovaAux.cpp）来做，这里只读。
+constexpr wchar_t kNativeAux[] = L"aux-zrm";
+
+inline std::wstring legacy_aux_id(const std::wstring& v) {
+  if (v == L"zrm" || v == L"flypy" || v == L"moqi")
+    return L"aux-" + v;
+  return v;
+}
+
 inline std::wstring aux() {
-  const std::wstring v = reg_string(L"NovaAux");
-  return (v == L"flypy" || v == L"moqi") ? v : L"zrm";
+  const std::wstring v = legacy_aux_id(reg_string(L"NovaAux"));
+  return valid_plugin_id(v) ? v : kNativeAux;
+}
+
+inline DWORD reg_dword(const wchar_t* name, DWORD fallback) {
+  DWORD v = 0, len = sizeof(v);
+  if (RegGetValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, name, RRF_RT_REG_DWORD,
+                   NULL, &v, &len) != ERROR_SUCCESS)
+    return fallback;
+  return v;
+}
+
+inline void set_reg_dword(const wchar_t* name, DWORD v) {
+  RegSetKeyValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, name, REG_DWORD, &v,
+                  sizeof(v));
+}
+
+// MARK: 插件开关（docs/plugins.md「开关的默认值」）
+// 只记用户动过的：HKCU\Software\Nova\NovaPluginsEnabled 下每个插件 id 一个 DWORD（1 开 0 关）。
+// 没动过的按 nova_plugins::default_on（内置）或默认开（导入的）。
+constexpr wchar_t kPluginsEnabledKey[] = WEASEL_REG_KEY L"\\NovaPluginsEnabled";
+
+// 用户动过的开关：id（UTF-16）→ 开/关。
+inline std::vector<std::pair<std::wstring, bool>> plugin_choices() {
+  std::vector<std::pair<std::wstring, bool>> out;
+  HKEY key;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kPluginsEnabledKey, 0, KEY_READ, &key) !=
+      ERROR_SUCCESS)
+    return out;
+  for (DWORD i = 0;; ++i) {
+    wchar_t name[128];
+    DWORD name_len = (DWORD)std::size(name), type = 0, value = 0,
+          size = sizeof(value);
+    const LSTATUS st = RegEnumValueW(key, i, name, &name_len, NULL, &type,
+                                     (LPBYTE)&value, &size);
+    if (st == ERROR_MORE_DATA)
+      continue;  // 不是 DWORD 的长值，跳过
+    if (st != ERROR_SUCCESS)
+      break;
+    if (type == REG_DWORD)
+      out.emplace_back(name, value != 0);
+  }
+  RegCloseKey(key);
+  return out;
+}
+
+inline void set_plugin_enabled(const std::wstring& id, bool on) {
+  DWORD v = on ? 1 : 0;
+  RegSetKeyValueW(HKEY_CURRENT_USER, kPluginsEnabledKey, id.c_str(), REG_DWORD,
+                  &v, sizeof(v));
+}
+
+// 删掉导入的插件后忘掉它的开关（有同 id 的内置插件时不调：开关归内置的）。
+inline void forget_plugin(const std::wstring& id) {
+  RegDeleteKeyValueW(HKEY_CURRENT_USER, kPluginsEnabledKey, id.c_str());
+}
+
+// 导入、删除一次加一。设给 Rime 的会话属性 nova_plugins_gen，lua/nova_quanpin.lua 看到变了就重读双拼表。
+inline DWORD plugins_gen() {
+  return reg_dword(L"NovaPluginsGen", 0);
+}
+
+inline void bump_plugins_gen() {
+  set_reg_dword(L"NovaPluginsGen", plugins_gen() + 1);
+}
+
+// 升级迁移（和 Mac 版 NovaPluginMigration 一样），两步各做一次，做完各记一个标记：
+//   1. NovaAux 的 zrm flypy moqi 换成 aux-zrm aux-flypy aux-moqi（打法的旧值和插件 id 同名，原样保留）。
+//   2. 正在用的打法和辅助码记成开，哪怕是默认关的新内置方案。
+// 设置窗口、部署、服务启动时都调；只读写注册表，很快。
+inline void migrate_plugins() {
+  if (!reg_dword(L"NovaPluginsMigrated", 0)) {
+    const std::wstring old = reg_string(L"NovaAux");
+    if (old == L"zrm" || old == L"flypy" || old == L"moqi")
+      set_reg_string(L"NovaAux", legacy_aux_id(old));
+    set_reg_dword(L"NovaPluginsMigrated", 1);
+  }
+  if (!reg_dword(L"NovaPluginsSwitchesMigrated", 0)) {
+    for (const wchar_t* name : {L"NovaLayout", L"NovaAux"}) {
+      const std::wstring id = reg_string(name);
+      if (!id.empty() && id != L"quanpin" && valid_plugin_id(id))
+        set_plugin_enabled(id, true);
+    }
+    set_reg_dword(L"NovaPluginsSwitchesMigrated", 1);
+  }
+}
+
+// MARK: 前端自己处理的开关（不是 Rime 选项）
+// 内嵌候选（nova-macos#26）：首选直接显示在输入框里。存在 NovaInlineCandidate（DWORD），
+// 没设过时照旧按 weasel.yaml / 方案的 style/inline_preedit；设过就按它：开 = inline_preedit + preedit_type preview。
+// 返回 -1 没设过，0 关，1 开。
+inline int inline_candidate() {
+  const DWORD v = reg_dword(L"NovaInlineCandidate", 2);
+  return v == 2 ? -1 : (v ? 1 : 0);
+}
+
+inline void set_inline_candidate(bool on) {
+  set_reg_dword(L"NovaInlineCandidate", on ? 1 : 0);
+}
+
+// 大写锁定开着时单按 Shift：关掉大写锁定，切回中文（nova-macos#27）。默认关。
+// 由输入法 DLL（WeaselTSF/KeyEventSink.cpp）处理，见 include/NovaCapsShift.h。
+inline bool caps_shift_to_chinese() {
+  return reg_dword(L"NovaCapsShiftToChinese", 0) != 0;
+}
+
+inline void set_caps_shift_to_chinese(bool on) {
+  set_reg_dword(L"NovaCapsShiftToChinese", on ? 1 : 0);
+}
+
+// 自动展开备选：auto（默认）/ focus_only（仅焦点或辅码）/ off（关闭）。
+inline std::wstring overview_mode() {
+  const std::wstring v = reg_string(L"NovaOverviewMode");
+  if (v == L"focus_only" || v == L"off")
+    return v;
+  return L"auto";
+}
+
+inline void set_overview_mode(const std::wstring& mode) {
+  const std::wstring v =
+      (mode == L"focus_only" || mode == L"off") ? mode : L"auto";
+  set_reg_string(L"NovaOverviewMode", v);
 }
 
 // 候选里的光标移动：每个动作从几组键里选一组，存在注册表字符串值 NovaKey<动作>，
@@ -220,13 +369,18 @@ inline bool handle_menu(UINT id) {
 
 // 弹出菜单前按注册表打勾。CheckMenuItem 按命令号找，子菜单里的也找得到。
 inline void check_menu(HMENU menu) {
+  // 用的是菜单里没有的方案（智能ABC、导入的……）时一项都不勾。
   const std::wstring cur = layout();
-  UINT cur_id = ID_NOVA_LAYOUT_ZRM;
+  UINT cur_id = 0;
   for (const auto& l : kLayouts)
     if (cur == l.key)
       cur_id = l.menu_id;
-  CheckMenuRadioItem(menu, ID_NOVA_LAYOUT_ZRM, ID_NOVA_LAYOUT_QUANPIN, cur_id,
-                     MF_BYCOMMAND);
+  if (cur_id)
+    CheckMenuRadioItem(menu, ID_NOVA_LAYOUT_ZRM, ID_NOVA_LAYOUT_QUANPIN, cur_id,
+                       MF_BYCOMMAND);
+  else
+    for (const auto& l : kLayouts)
+      CheckMenuItem(menu, l.menu_id, MF_BYCOMMAND | MF_UNCHECKED);
   for (const auto& t : kToggles)
     CheckMenuItem(menu, t.menu_id,
                   MF_BYCOMMAND | (toggle(t) ? MF_CHECKED : MF_UNCHECKED));

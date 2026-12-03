@@ -4,6 +4,7 @@
 #include "Globals.h"
 #include <WeaselIPC.h>
 #include <WeaselIPCData.h>
+#include <NovaCapsShift.h>
 
 class CCandidateList;
 class CLangBarItemButton;
@@ -263,4 +264,18 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   std::shared_ptr<weasel::Context> _pendingUIContext;
   weasel::Status _pendingUIStatus;
   bool _hasPendingUI = false;
+
+  // Nova: Caps Lock on + single Shift tap turns Caps Lock off and switches back
+  // to Chinese (nova-macos#27, include/NovaCapsShift.h). Returns true when the
+  // key event was consumed by this feature.
+  bool _NovaCapsShift(WPARAM wParam, LPARAM lParam, BOOL* pfEaten);
+  void _NovaCapsShiftAfterKey(WPARAM wParam, LPARAM lParam);
+  nova::CapsShiftTap _novaCapsTap;
+  // Last event fed to _novaCapsTap: OnTestKeyDown + OnKeyDown can deliver the
+  // same key event twice when it is not eaten.
+  WPARAM _novaLastW = 0;
+  LPARAM _novaLastL = 0;
+  // The synthetic Caps Lock press we sent: still expecting its down / up.
+  bool _novaSynthDown = false, _novaSynthUp = false;
+  ULONGLONG _novaSynthTime = 0;
 };

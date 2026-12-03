@@ -16,6 +16,8 @@
 #      去掉鼠须管的 squirrel.yaml，加上小狼毫的 weasel.yaml 和使用说明 help.html。
 #      词库是在 Mac 上编的；Windows 上用同一份 .bin，200 句逐键回放和 Mac 输出一致。
 #      nova_aux/ 里的词条表在 Mac 上是 xz 压缩的；Windows 版没有 xz 解压，解开后再打包（安装包本身用 LZMA 压缩）。
+#      内置插件（plugins/<id>/，双拼方案的 keys.tsv、辅助码的 aux.tsv，见 nova-macos docs/plugins.md）随 SharedSupport
+#      原样带上，装进 data\plugins\（rime 的共享目录，lua/nova_quanpin.lua 找插件时也看这里）。
 #   4. makensis output/nova.nsi。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -26,15 +28,17 @@ MACOS="${NOVA_MACOS_DIR:-../nova-macos}"
 SS="$MACOS/build-release/Build/Products/Release/Squirrel.app/Contents/SharedSupport"
 UPSTREAM_BASE=f96ed24   # 分叉前的小狼毫提交；之后改过的文件都要拷过去
 
-# 用户名可能带空格，scp 的 user@host 写法不认，所以用临时 ssh 配置给这台机器起个别名
+# 用户名可能带空格，scp 的 user@host 写法不认，所以用临时 ssh 配置给这台机器起个别名。
+# 启用 ControlMaster 复用同一条连接，避免连续几十次 ssh/scp 撞 Windows sshd 的 MaxStartups 被掐断。
 SSHCFG=$(mktemp -t nova-ssh)
-trap 'rm -f "$SSHCFG"' EXIT
-printf 'Host novawin\n  HostName %s\n  User "%s"\n  BatchMode yes\n' "$HOST" "$WUSER" >"$SSHCFG"
+SSHCTL="/tmp/nova-ssh-ctl-$$"
+trap 'ssh -F "$SSHCFG" -O exit novawin >/dev/null 2>&1 || true; rm -f "$SSHCFG" "$SSHCTL"' EXIT
+printf 'Host novawin\n  HostName %s\n  User "%s"\n  BatchMode yes\n  ControlMaster auto\n  ControlPath %s\n  ControlPersist 60\n' "$HOST" "$WUSER" "$SSHCTL" >"$SSHCFG"
 if [ -f ~/.ssh/config ]; then printf 'Include ~/.ssh/config\n' >>"$SSHCFG"; fi
 W=novawin
 wssh() { ssh -F "$SSHCFG" "$W" "$1" 2>&1 | grep -v '^\*\*' || true; }
-wput() { scp -q -F "$SSHCFG" "$@" || { echo "上传失败：$*"; exit 1; }; }
-wget_() { scp -q -F "$SSHCFG" "$W:$1" "$2" || { echo "下载失败：$1"; exit 1; }; }
+wput() { scp -O -q -F "$SSHCFG" "$@" || { echo "上传失败：$*"; exit 1; }; }
+wget_() { scp -O -q -F "$SSHCFG" "$W:$1" "$2" || { echo "下载失败：$1"; exit 1; }; }
 
 [ -f "$SS/build/nova_wx.table.bin" ] || { echo "没有 nova-macos 编好的数据：$SS。先在 nova-macos 运行 scripts/build-nova.sh。"; exit 1; }
 
@@ -42,12 +46,11 @@ if [ -z "${NOVA_SKIP_BUILD:-}" ]; then
   echo "== 拷源码到 Windows"
   files=$( { git diff --name-only "$UPSTREAM_BASE"; git ls-files --others --exclude-standard; } \
     | grep -E '\.(cpp|h|hpp|rc|vcxproj|filters|ico|bat|patch)$' | sort -u)
-  for d in $(for f in $files; do dirname "$f"; done | sort -u); do
-    wssh "if not exist C:\\nova\\nova-windows\\${d//\//\\} mkdir C:\\nova\\nova-windows\\${d//\//\\}" >/dev/null
-  done
-  for f in $files; do
-    [ -f "$f" ] && wput "$f" "$W:C:/nova/nova-windows/$f"
-  done
+  existing=()
+  while IFS= read -r f; do
+    [ -f "$f" ] && existing+=("$f")
+  done <<< "$files"
+  COPYFILE_DISABLE=1 tar -cf - "${existing[@]}" | ssh -F "$SSHCFG" "$W" 'tar -xf - -C C:/nova/nova-windows'
   for f in "$MACOS"/nova-ui/src/*.cc "$MACOS"/nova-ui/src/*.h; do
     [ -f "$f" ] && wput "$f" "$W:C:/nova/nova-macos/nova-ui/src/"
   done
@@ -86,9 +89,16 @@ bash nova/prepare-windows-schema.sh "$D"
 cp output/data/weasel.yaml nova/help.html "$D/"
 xz -dc "$D/nova_aux/nova_wx.base.xz" >"$D/nova_aux/nova_wx.base.txt"
 rm "$D/nova_aux/nova_wx.base.xz"
-for f in nova_wx.base.txt flypy.txt moqi.txt; do
-  [ -s "$D/nova_aux/$f" ] || { echo "缺少辅助码数据 nova_aux/$f"; exit 1; }
+[ -s "$D/nova_aux/nova_wx.base.txt" ] || { echo "缺少辅助码数据 nova_aux/nova_wx.base.txt"; exit 1; }
+# 插件：老用户的打法、辅助码都要在（小鹤、微软、搜狗没了会悄悄回到自然码）。
+for f in zrm/keys.tsv flypy/keys.tsv mspy/keys.tsv sogou/keys.tsv aux-zrm/aux.tsv aux-flypy/aux.tsv aux-moqi/aux.tsv; do
+  [ -s "$D/plugins/$f" ] || { echo "缺少内置插件 plugins/$f（nova-macos 要先用 scripts/build-nova.sh 编出带插件的 app）"; exit 1; }
 done
+grep -q 'nova_layout' "$D/lua/nova_quanpin.lua" || { echo "nova-macos 的 lua 还不认插件（nova_layout），和这个版本的 Windows 前端对不上"; exit 1; }
+# SharedSupport 里的方案比 nova-macos 源码旧时提醒一下（打出来的包用的是 SharedSupport 里的）。
+cmp -s "$D/nova.schema.yaml" "$MACOS/nova-schema/nova.schema.yaml" ||
+  echo "注意：SharedSupport 的 nova.schema.yaml 和 nova-macos/nova-schema 里的不一样，nova-macos 可能要重新 build-nova.sh"
+echo "内置插件 $(ls "$D/plugins" | wc -l | tr -d ' ') 个"
 echo "数据 $(du -sh "$D" | cut -f1)"
 
 echo "== 打包"
@@ -97,3 +107,5 @@ mkdir -p output/archives
 VI_VERSION="$(echo "${VERSION%%-*}.0.0.0" | cut -d. -f1-4)"
 (cd output && makensis -V2 -DNOVA_VERSION="$VERSION" -DNOVA_VI_VERSION="$VI_VERSION" nova.nsi)
 ls -la "output/archives/Nova-$VERSION-installer.exe"
+# SHA256SUMS 和安装包一起传到 Release：nova-update 脚本按它校验下载。
+(cd output/archives && shasum -a 256 "Nova-${VERSION}-installer.exe" > SHA256SUMS && cat SHA256SUMS)

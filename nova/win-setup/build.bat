@@ -30,8 +30,8 @@ copy /y "%M%\nova-lm\build-win.cmake" "%LR%\plugins\nova-lm\" >nul || goto fail
 copy /y "%W%\include\NovaModelApi.h" "%LR%\plugins\nova-lm\" >nul || goto fail
 git -C "%LR%" apply --directory=plugins/nova-lm "%~dp0nova-lm-windows.patch" || goto fail
 copy /y "%LR%\plugins\nova-lm\build-win.cmake" "%LR%\plugins\nova-lm\CMakeLists.txt" >nul || goto fail
-rem Nova patch on librime (nova-macos\nova-lm\librime-nova.patch). Skip if already applied.
-git -C "%LR%" apply --reverse --check "%M%\nova-lm\librime-nova.patch" >nul 2>&1 || git -C "%LR%" apply "%M%\nova-lm\librime-nova.patch" || goto fail
+rem Nova patch on librime (nova-macos\nova-lm\librime-nova.patch). Skip if already applied; reset src/ if an older patch was applied.
+git -C "%LR%" apply --reverse --check "%M%\nova-lm\librime-nova.patch" >nul 2>&1 || (git -C "%LR%" checkout -- src/ && git -C "%LR%" apply "%M%\nova-lm\librime-nova.patch") || goto fail
 call :librime || goto fail
 
 echo [build] == weasel x64

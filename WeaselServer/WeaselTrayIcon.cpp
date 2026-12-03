@@ -5,6 +5,7 @@
 // nasty
 #include <resource.h>
 #include <NovaOptions.h>
+#include <NovaDiagLog.h>
 
 static UINT mode_icon[] = {IDI_ZH, IDI_ZH, IDI_EN, IDI_RELOAD, IDI_FULL_SHAPE};
 static const WCHAR* mode_label[] = {NULL, /*L"中文"*/ NULL, /*L"西文"*/ NULL,
@@ -68,7 +69,12 @@ void WeaselTrayIcon::ApplyRefresh() {
     m_refresh_pending = false;
     m_refresh_in_progress = true;
   }
+  // Shell_NotifyIcon 同步等托盘宿主（资源管理器，或 MyDockFinder 之类）处理。慢了记一笔（nova-windows#18）。
+  const ULONGLONG started = ::GetTickCount64();
   Refresh(state);
+  const ULONGLONG took = ::GetTickCount64() - started;
+  if (took > 500)
+    nova_diag::Write(nova_diag::Format("tray: refresh took %llu ms", took));
   {
     std::lock_guard<std::mutex> lock(m_state_mutex);
     m_refresh_in_progress = false;

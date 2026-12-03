@@ -4,6 +4,9 @@
 #include <Windows.h>
 #include <resource.h>
 #include <WeaselUtility.h>
+#include <NovaDiagLog.h>
+#include <atomic>
+#include <thread>
 
 namespace weasel {
 class PipeServer : public PipeChannel<DWORD, PipeMessage> {
@@ -192,6 +195,33 @@ LRESULT ServerImpl::OnTimer(UINT, WPARAM id, LPARAM, BOOL& handled) {
   return 0;
 }
 
+// Nova（nova-windows#18：第一次切到 Nova 时聊天软件、MyDockFinder 卡死）：每个请求都在 g_api_mutex 里
+// 排队处理，请求的程序在自己的界面线程上同步等回复。一个请求卡住，所有打字的程序都跟着卡。
+// 这里记下慢的请求（等锁或处理超过 1 秒），另有一个看门狗线程：某个请求卡了 3 秒以上时写一行，
+// 并看服务的主线程还有没有反应（主线程卡在托盘图标 Shell_NotifyIcon 上、而托盘宿主又在等输入法回复时，
+// 就是死锁）。都写进 %TEMP%\rime.nova\nova_ui.log，「导出日志」会带上。
+static std::atomic<ULONGLONG> g_busy_since{0};
+static std::atomic<DWORD> g_busy_msg{0};
+
+static void NovaIpcWatchdog(HWND main_window) {
+  ULONGLONG reported = 0;
+  for (;;) {
+    ::Sleep(1000);
+    const ULONGLONG since = g_busy_since.load();
+    const ULONGLONG now = ::GetTickCount64();
+    if (!since || since == reported || now - since < 3000)
+      continue;
+    reported = since;
+    DWORD_PTR r = 0;
+    const bool main_ok =
+        ::SendMessageTimeoutW(main_window, WM_NULL, 0, 0,
+                              SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &r) != 0;
+    nova_diag::Write(nova_diag::Format(
+        "ipc: request %lu stuck for %llu ms; server main thread %s",
+        g_busy_msg.load(), now - since, main_ok ? "responsive" : "NOT responding"));
+  }
+}
+
 int ServerImpl::Run() {
   // This workaround causes a VC internal error:
   // void PipeServer::Listen(ServerHandler handler);
@@ -200,9 +230,26 @@ int ServerImpl::Run() {
   // auto listener = boost::bind(&PipeServer::Listen, channel.get(), handler);
   //
   auto listener = [this](PipeMessage msg, PipeServer::Respond resp) -> void {
-    std::lock_guard guard(g_api_mutex);
-    HandlePipeMessage(msg, resp);
+    const ULONGLONG asked = ::GetTickCount64();
+    DWORD result = 0;
+    {
+      std::lock_guard guard(g_api_mutex);
+      const ULONGLONG got = ::GetTickCount64();
+      g_busy_msg = (DWORD)msg.Msg;
+      g_busy_since = got;
+      struct BusyReset {
+        ~BusyReset() { g_busy_since = 0; }
+      } reset;
+      result = HandlePipeMessage(msg);
+      const ULONGLONG done = ::GetTickCount64();
+      if (got - asked > 1000 || done - got > 1000)
+        nova_diag::Write(nova_diag::Format(
+            "ipc: request %lu waited %llu ms for the lock, took %llu ms",
+            (DWORD)msg.Msg, got - asked, done - got));
+    }
+    resp(result);
   };
+  std::thread(NovaIpcWatchdog, m_hWnd).detach();
   pipeThread = std::make_unique<boost::thread>(
       [this, &listener]() { channel->Listen(listener); });
 
@@ -418,8 +465,7 @@ DWORD ServerImpl::OnNovaAction(WEASEL_IPC_COMMAND uMsg,
   __result = _result;                     \
   }
 
-template <typename _Resp>
-void ServerImpl::HandlePipeMessage(PipeMessage pipe_msg, _Resp resp) {
+DWORD ServerImpl::HandlePipeMessage(PipeMessage pipe_msg) {
   DWORD result;
 
   MAP_PIPE_MSG_HANDLE(pipe_msg.Msg, pipe_msg.wParam, pipe_msg.lParam)
@@ -444,7 +490,7 @@ void ServerImpl::HandlePipeMessage(PipeMessage pipe_msg, _Resp resp) {
   PIPE_MSG_HANDLE(WEASEL_IPC_TRAY_COMMAND, OnCommand);
   END_MAP_PIPE_MSG_HANDLE(result);
 
-  resp(result);
+  return result;
 }
 
 PipeServer::PipeServer(std::wstring&& pn_cmd, SECURITY_ATTRIBUTES* s)

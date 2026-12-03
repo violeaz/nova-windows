@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "NovaAux.h"
 #include "NovaAuxGen.h"
+#include "NovaPluginStore.h"
 #include <WeaselIPC.h>
 #include <WeaselUtility.h>
 #include <NovaOptions.h>
@@ -12,12 +13,6 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
 namespace nova_aux {
-
-const Scheme kSchemes[kSchemeCount] = {
-    {L"zrm", L"自然码形码", "自然码"},
-    {L"flypy", L"小鹤形码", "小鹤"},
-    {L"moqi", L"墨奇码", "墨奇"},
-};
 
 const wchar_t* const kStages[kStageCount] = {
     L"生成词库", L"读取词条", L"整理词条", L"写入词库", L"重新加载"};
@@ -65,18 +60,26 @@ std::wstring current() {
 }
 
 std::wstring scheme_name(const std::wstring& id) {
-  for (const auto& s : kSchemes)
-    if (id == s.id)
-      return s.name;
-  return kSchemes[0].name;
+  const auto p = nova_plugins::find_usable(nova_store::builtin_dir(),
+                                           nova_store::user_dir(), wtou8(id), "aux");
+  return p ? u8tow(p->name) : L"自然码形码";
 }
 
 bool needs_rebuild() {
-  return current() != L"zrm" &&
+  return current() != nova::kNativeAux &&
          nova::reg_string(L"NovaAuxStamp") != base_stamp();
 }
 
 bool rebuild_if_needed() {
+  // 选着的辅助码插件不在了（删掉了、文件坏了）：回到自然码形码（和 Mac 版 NovaAux.ensureAvailable 一样）。
+  if (current() != nova::kNativeAux &&
+      !nova_plugins::find_usable(nova_store::builtin_dir(), nova_store::user_dir(),
+                                 wtou8(current()), "aux")) {
+    LOG(WARNING) << "Nova: aux plugin " << wtou8(current())
+                 << " is gone, switching back to aux-zrm";
+    Builder builder;
+    return builder.run(nova::kNativeAux);
+  }
   if (!needs_rebuild())
     return true;
   LOG(INFO) << "Nova: word table is out of date, regenerating for "
@@ -172,7 +175,7 @@ bool Builder::run(const std::wstring& scheme) {
   const fs::path build = user / L"build";
   std::error_code ec;
 
-  if (scheme == L"zrm") {
+  if (scheme == nova::kNativeAux) {
     // 回到预编译的词表和 prism：删掉用户目录里的。
     set(4);
     const bool ok = maintain([&] {
@@ -190,20 +193,19 @@ bool Builder::run(const std::wstring& scheme) {
     return true;
   }
 
-  const Scheme* found = nullptr;
-  for (const auto& s : kSchemes)
-    if (scheme == s.id)
-      found = &s;
-  if (!found)
-    return fail(L"不认识的辅助码：" + scheme);
+  // 辅助码插件（用户导入的优先，有问题时用内置的）：aux.tsv 和写进文件头的名字。
+  const auto plugin = nova_plugins::find_usable(
+      nova_store::builtin_dir(), nova_store::user_dir(), wtou8(scheme), "aux");
+  if (!plugin)
+    return fail(L"找不到辅助码插件 " + scheme + L"，或者它的文件坏了。");
 
   set(0);
   fs::create_directories(user, ec);
   std::string missing;
   const bool generated = generate(
-      aux_dir() / L"nova_wx.base.txt", aux_dir() / (scheme + L".txt"),
-      found->label, user / kSources[0], user / kSources[1],
-      [this](double p) { set(0, p); }, &missing);
+      aux_dir() / L"nova_wx.base.txt", plugin->dir / L"aux.tsv", plugin->label,
+      user / kSources[0], user / kSources[1], [this](double p) { set(0, p); },
+      &missing);
   auto drop_sources = [&] {
     for (const auto* f : kSources)
       remove_quietly(user / f);

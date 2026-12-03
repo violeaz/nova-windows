@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "NovaLogExport.h"
+#include "NovaPluginStore.h"
 #include "NovaLogRedact.h"
 #include <NovaOptions.h>
 #include <WeaselConstants.h>
@@ -312,6 +313,12 @@ std::string InfoText(const tm& now, const std::vector<std::string>& included,
               : "深色")
       << "\n";
   out << "双拼方案: " << Utf8(nova::layout()) << "\n";
+  out << "辅助码: " << Utf8(nova::aux()) << "\n";
+  // 插件（内置和导入的）：能不能用、开没开。
+  for (const auto& p : nova_store::scan())
+    out << "  插件 " << p.key() << " " << p.type << " " << p.version
+        << (p.usable() ? "" : " 不能用") << (nova_store::is_enabled(p) ? " 开" : " 关")
+        << "\n";
   for (const auto& t : nova::kToggles)
     out << "  选项 " << t.option << ": " << (nova::toggle(t) ? "开" : "关") << "\n";
 

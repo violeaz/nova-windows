@@ -3,6 +3,8 @@
 ; - 只装 x64（Windows 10 及以上），装到 Program Files\Nova\nova-<版本>。
 ; - 只带 Nova 方案。方案、Lua、GPT-2 模型和预编译好的词库都在 nova-data\，装进 data\。
 ; - 多一页「选择输入方式」，写进 HKCU\Software\Nova\NovaLayout（见 include/NovaOptions.h）。
+;   已经在用别的双拼插件（智能ABC、导入的……）时多一项「保持现在的打法」，默认选它。
+; - 登记 .novaplugin 文件关联：双击运行 WeaselDeployer.exe /importplugin "%1"（打开设置的「插件」页导入）。
 ; - 1.0.5 起和小狼毫完全分开：TSF CLSID、注册表键（Software\Nova）、用户目录（%APPDATA%\Nova）、
 ;   System32 里的 nova.dll、IPC 管道名都是自己的，装 Nova 不再动小狼毫，两者可以同时装。
 ; - 不弹小狼毫的方案设置窗口，不检查更新。
@@ -53,6 +55,7 @@ Var RadioFlypy
 Var RadioMspy
 Var RadioSogou
 Var RadioQuanpin
+Var RadioKeep
 Var OldRoot
 
 !define MUI_WELCOMEPAGE_TITLE "安装 Nova 星语 ${NOVA_VERSION}"
@@ -62,9 +65,13 @@ Var OldRoot
 Page custom LayoutPage LayoutLeave
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TITLE "Nova 星语装好了"
-!define MUI_FINISHPAGE_TEXT "在任务栏的输入法列表里选「Nova 星语」就能用。$\r$\n$\r$\n托盘里的星语图标上点右键，可以换输入方式、打开使用说明。"
+!define MUI_FINISHPAGE_TEXT "在任务栏输入法列表里选「Nova 星语」就能用。$\r$\n$\r$\n覆盖升级后建议注销重登，让已打开的程序加载新版。"
 !define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\data\help.html"
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "打开使用说明"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_NOTCHECKED
+!define MUI_FINISHPAGE_RUN_TEXT "立即注销并重新登录（请先保存工作）"
+!define MUI_FINISHPAGE_RUN_FUNCTION "LogoffNow"
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -73,6 +80,10 @@ Page custom LayoutPage LayoutLeave
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
 ;--------------------------------
+
+Function LogoffNow
+  Exec '"$SYSDIR\shutdown.exe" /l'
+FunctionEnd
 
 Function .onInit
   ${IfNot} ${AtLeastWin10}
@@ -109,6 +120,14 @@ Function LayoutPage
   Pop $RadioSogou
   ${NSD_CreateRadioButton} 10u 88u 100% 14u "全拼（可以只打声母：wm → 我们）"
   Pop $RadioQuanpin
+  StrCpy $RadioKeep ""
+  ${Select} $Layout
+    ${Case5} "zrm" "flypy" "mspy" "sogou" "quanpin"
+    ${CaseElse}
+      ; 设置里选了插件方案（智能ABC、导入的……）：默认保持不变。
+      ${NSD_CreateRadioButton} 10u 104u 100% 14u "保持现在的打法（$Layout）"
+      Pop $RadioKeep
+  ${EndSelect}
   ${Select} $Layout
     ${Case} "flypy"
       ${NSD_Check} $RadioFlypy
@@ -118,13 +137,25 @@ Function LayoutPage
       ${NSD_Check} $RadioSogou
     ${Case} "quanpin"
       ${NSD_Check} $RadioQuanpin
-    ${CaseElse}
+    ${Case} "zrm"
       ${NSD_Check} $RadioZrm
+    ${CaseElse}
+      ${If} $RadioKeep != ""
+        ${NSD_Check} $RadioKeep
+      ${Else}
+        ${NSD_Check} $RadioZrm
+      ${EndIf}
   ${EndSelect}
   nsDialogs::Show
 FunctionEnd
 
 Function LayoutLeave
+  ${If} $RadioKeep != ""
+    ${NSD_GetState} $RadioKeep $0
+    ${If} $0 == ${BST_CHECKED}
+      Return
+    ${EndIf}
+  ${EndIf}
   StrCpy $Layout "zrm"
   ${NSD_GetState} $RadioFlypy $0
   ${If} $0 == ${BST_CHECKED}
@@ -293,7 +324,16 @@ Section "Nova"
   WriteRegDWORD HKLM "${REG_UNINST_KEY}" "NoRepair" 1
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  DetailPrint "准备方案（第一次约半分钟；用小鹤、墨奇辅助码时约一分钟）……"
+  ; .novaplugin 文件关联：双击导入插件（WeaselDeployer.cpp 的 /importplugin）。
+  SetRegView 64
+  WriteRegStr HKLM "Software\Classes\.novaplugin" "" "Nova.Plugin"
+  WriteRegStr HKLM "Software\Classes\Nova.Plugin" "" "Nova 星语插件"
+  WriteRegStr HKLM "Software\Classes\Nova.Plugin\DefaultIcon" "" '"$INSTDIR\WeaselDeployer.exe",0'
+  WriteRegStr HKLM "Software\Classes\Nova.Plugin\shell\open\command" "" '"$INSTDIR\WeaselDeployer.exe" /importplugin "%1"'
+  SetRegView 32
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+
+  DetailPrint "准备方案（第一次约半分钟；用别的辅助码时约一分钟）……"
   ExecWait '"$INSTDIR\WeaselDeployer.exe" /deploy'
 
   SetRegView 64
@@ -320,7 +360,10 @@ Section "Uninstall"
   DeleteRegKey HKLM "${REG_UNINST_KEY}"
   SetRegView 64
   DeleteRegValue HKLM "${RUN_KEY}" "NovaServer"
+  DeleteRegKey HKLM "Software\Classes\.novaplugin"
+  DeleteRegKey HKLM "Software\Classes\Nova.Plugin"
   SetRegView 32
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 
   SetOutPath $TEMP
   RMDir /r /REBOOTOK "$INSTDIR"
