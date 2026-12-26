@@ -41,6 +41,10 @@ class UIImpl {
   }
   void ShowWithTimeout(size_t millisec) { WithPanel([&](auto& p) { return p.ShowWithTimeout(millisec); }); }
   bool IsCountingDown() const { return WithPanel([&](auto& p) { return p.IsCountingDown(); }); }
+  void PostServerSnapshot(ServerUiSnapshot snapshot) {
+    if (native)
+      native->PostServerSnapshot(std::move(snapshot));
+  }
 };
 // ----------------------------------------------------------------------------
 BOOL UI::IsCountingDown() const {
@@ -57,7 +61,9 @@ BOOL UI::IsShown() const {
   return pimpl_ && pimpl_->IsShown();
 }
 void UI::UpdateInputPosition(RECT const& rc) {
-  if (pimpl_ && pimpl_->WithPanel([&](auto& p) { return p.IsWindow(); })) {
+  input_pos_ = rc;
+  has_input_pos_ = true;
+  if (pimpl_) {
     pimpl_->WithPanel([&](auto& p) { return p.MoveTo(rc); });
   }
 }
@@ -76,6 +82,11 @@ void UI::Update(const Context& ctx, const Status& status) {
     }
   }
   Refresh();
+}
+void UI::PostServerSnapshot(ServerUiSnapshot snapshot) {
+  if (pimpl_) {
+    pimpl_->PostServerSnapshot(std::move(snapshot));
+  }
 }
 void UI::Refresh() {
   if (pimpl_) {
@@ -102,6 +113,7 @@ void UI::Hide() {
   }
 }
 void UI::Destroy(bool full) {
+  has_input_pos_ = false;
   if (pimpl_) {
     if (pimpl_->WithPanel([&](auto& p) { return p.IsWindow(); }))
       pimpl_->WithPanel([&](auto& p) { return p.DestroyWindow(); });
@@ -115,13 +127,18 @@ void UI::Destroy(bool full) {
 bool UI::Create(HWND parent, bool preview_mode) {
   if (pimpl_) {
     pimpl_->WithPanel([&](auto& p) { return p.SetPreviewMode(preview_mode); });
-    pimpl_->WithPanel([&](auto& p) { return p.Create(parent, preview_mode); });
-    return true;
+  } else {
+    pimpl_ = std::make_unique<UIImpl>(
+        *this, !in_server_ && !preview_mode && UseNovaCompatPanel());
+    if (!pimpl_)
+      return false;
   }
-  pimpl_ = std::make_unique<UIImpl>(*this, !preview_mode && UseNovaCompatPanel());
-  if (!pimpl_)
-    return false;
-  return pimpl_->WithPanel([&](auto& p) { return p.Create(parent, preview_mode); });
+  const bool ok = pimpl_->WithPanel(
+      [&](auto& p) { return !!p.Create(parent, preview_mode); });
+  if (ok && has_input_pos_ && !preview_mode) {
+    pimpl_->WithPanel([&](auto& p) { return p.MoveTo(input_pos_); });
+  }
+  return ok;
 }
 bool UI::GetIsReposition() {
   return pimpl_ && pimpl_->WithPanel([&](auto& p) { return p.GetIsReposition(); });

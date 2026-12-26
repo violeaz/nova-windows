@@ -27,6 +27,7 @@
 #define ID_WEASELTRAY_DISABLE_ASCII     40014
 #define ID_WEASELTRAY_RERUN_SERVICE     40015
 #define ID_WEASELTRAY_LOGDIR            40016
+#define ID_WEASELTRAY_PLUGINS           40017
 #define ID_NOVA_LAYOUT_ZRM              40020
 #define ID_NOVA_LAYOUT_FLYPY            40021
 #define ID_NOVA_LAYOUT_MSPY             40022
@@ -41,8 +42,8 @@
 #define ID_NOVA_FUZZY_NL                40033
 #define ID_NOVA_FUZZY_FH                40034
 #define ID_NOVA_FUZZY_RL                40035
-#define ID_NOVA_SP_ABBREV               40036
-#define ID_NOVA_LAST_ALTS               40037
+#define ID_NOVA_SP_ABBREV               40043
+#define ID_NOVA_LAST_ALTS               40044
 #define ID_NOVA_ENGLISH                 40036
 #define ID_NOVA_EXPORT_LOGS             40037
 

@@ -58,7 +58,8 @@ STDMETHODIMP_(ULONG) CCandidateList::Release(void) {
 }
 
 STDMETHODIMP CCandidateList::GetDescription(BSTR* pbstr) {
-  if (!pbstr) return E_INVALIDARG;
+  if (!pbstr)
+    return E_INVALIDARG;
   *pbstr = SysAllocString(L"Nova Candidate List");
   return *pbstr ? S_OK : E_OUTOFMEMORY;
 }
@@ -90,7 +91,7 @@ STDMETHODIMP CCandidateList::GetUpdatedFlags(DWORD* pdwFlags) {
     return E_INVALIDARG;
 
   *pdwFlags = TF_CLUIE_DOCUMENTMGR | TF_CLUIE_COUNT | TF_CLUIE_SELECTION |
-              TF_CLUIE_STRING | TF_CLUIE_CURRENTPAGE;
+              TF_CLUIE_STRING | TF_CLUIE_PAGEINDEX | TF_CLUIE_CURRENTPAGE;
   return S_OK;
 }
 
@@ -107,16 +108,25 @@ STDMETHODIMP CCandidateList::GetDocumentMgr(ITfDocumentMgr** ppdim) {
 }
 
 STDMETHODIMP CCandidateList::GetCount(UINT* pCandidateCount) {
+  if (!pCandidateCount)
+    return E_INVALIDARG;
+  _uiElementQueried = true;
   *pCandidateCount = static_cast<UINT>(_candidateContext.cinfo.candies.size());
   return S_OK;
 }
 
 STDMETHODIMP CCandidateList::GetSelection(UINT* pSelectedCandidateIndex) {
+  if (!pSelectedCandidateIndex)
+    return E_INVALIDARG;
+  _uiElementQueried = true;
   *pSelectedCandidateIndex = _candidateContext.cinfo.highlighted;
   return S_OK;
 }
 
 STDMETHODIMP CCandidateList::GetString(UINT uIndex, BSTR* pbstr) {
+  if (!pbstr)
+    return E_INVALIDARG;
+  _uiElementQueried = true;
   *pbstr = nullptr;
   auto& cinfo = _candidateContext.cinfo;
   if (uIndex >= cinfo.candies.size())
@@ -125,7 +135,7 @@ STDMETHODIMP CCandidateList::GetString(UINT uIndex, BSTR* pbstr) {
   auto& str = cinfo.candies[uIndex].str;
   *pbstr = SysAllocStringLen(str.c_str(), static_cast<UINT>(str.size()));
 
-  return S_OK;
+  return *pbstr ? S_OK : E_OUTOFMEMORY;
 }
 
 STDMETHODIMP CCandidateList::GetPageIndex(UINT* pIndex,
@@ -133,6 +143,7 @@ STDMETHODIMP CCandidateList::GetPageIndex(UINT* pIndex,
                                           UINT* puPageCnt) {
   if (!puPageCnt)
     return E_INVALIDARG;
+  _uiElementQueried = true;
   *puPageCnt = 1;
   if (pIndex) {
     if (uSize < *puPageCnt) {
@@ -200,6 +211,15 @@ STDMETHODIMP CCandidateList::FinalizeExactCompositionString() {
   return E_NOTIMPL;
 }
 
+size_t CCandidateList::CandidateCount() const {
+  return _candidateContext.cinfo.candies.size();
+}
+
+std::wstring CCandidateList::FirstCandidateText() const {
+  const auto& candies = _candidateContext.cinfo.candies;
+  return candies.empty() ? std::wstring() : candies[0].str;
+}
+
 void CCandidateList::UpdateUI(const Context& ctx, const Status& status) {
   SetCandidateData(ctx);
   if (_ui->style().inline_preedit) {
@@ -211,14 +231,36 @@ void CCandidateList::UpdateUI(const Context& ctx, const Status& status) {
   /// In UWP, candidate window will only be shown
   /// if it is owned by active view window
   //_UpdateOwner();
+  if (status.composing && !_uiStarted)
+    StartUI();
+
   _ui->Update(ctx, status);
   if (_uiStarted)
     _UpdateUIElement();
 
-  if (status.composing)
-    Show(_pbShow);
-  else
-    Show(FALSE);
+  // 自动探测「假 UI-less」宿主（rime/weasel#1964、#1876，nova-windows#13）：
+  // 英雄联盟、暗黑2重制版等客户端在 BeginUIElement 返回 _pbShow = FALSE
+  // 声称自绘候选， 却在 UpdateUIElement 后从不调用 GetCount / GetString
+  // 拉取任何候选，导致玩家盲打。
+  // 一旦发现宿主未查询候选列表，立即回退创建置顶不抢焦点的
+  // WeaselPanel（支持无边框窗口化与 Win10/11 全屏优化 FSO 合成叠加，且零 D3D
+  // Hook 注入，不触碰反作弊红线）。
+  if (_uiStarted && !_pbShow && !_fakeUILess && status.composing &&
+      !ctx.cinfo.candies.empty() && !_uiElementQueried) {
+    _fakeUILess = true;
+    nova_diag::LogIfChanged(
+        "tsf.FakeUILess",
+        "pbShow=0 but host never queried candidates; fallback to WeaselPanel");
+    if (!_oopUI) {
+      _ui->style() = _style;
+      _MakeUIWindow();
+      _ui->Refresh();
+    }
+  }
+
+  if (!_oopUI && (_pbShow || _fakeUILess)) {
+    Show(status.composing ? TRUE : FALSE);
+  }
 }
 
 void CCandidateList::UpdateStyle(const UIStyle& sty) {
@@ -226,7 +268,8 @@ void CCandidateList::UpdateStyle(const UIStyle& sty) {
 }
 
 void CCandidateList::UpdateInputPosition(RECT const& rc) {
-  _ui->UpdateInputPosition(rc);
+  if (!_oopUI)
+    _ui->UpdateInputPosition(rc);
 }
 
 void CCandidateList::Destroy() {
@@ -256,9 +299,9 @@ HWND CCandidateList::_GetActiveWnd() {
   // Reset current context
   _pContextDocument = nullptr;
 
-  if (pThreadMgr != nullptr && SUCCEEDED(pThreadMgr->GetFocus(&pDocumentMgr)) && pDocumentMgr &&
-      SUCCEEDED(pDocumentMgr->GetTop(&pContext)) && pContext &&
-      SUCCEEDED(pContext->GetActiveView(&pContextView))) {
+  if (pThreadMgr && SUCCEEDED(pThreadMgr->GetFocus(&pDocumentMgr)) &&
+      pDocumentMgr && SUCCEEDED(pDocumentMgr->GetTop(&pContext)) && pContext &&
+      SUCCEEDED(pContext->GetActiveView(&pContextView)) && pContextView) {
     // Set current context
     _pContextDocument = pContext;
     pContextView->GetWnd(&w);
@@ -313,6 +356,8 @@ void CCandidateList::StartUI() {
     _ui->novaCallback() = [this](int kind, int value) {
       _tsf->HandleNovaAction(kind, value);
     };
+  _uiElementQueried = false;
+  _fakeUILess = false;
   _pbShow = TRUE;
   hr = pUIElementMgr->BeginUIElement(this, &_pbShow, &uiid);
   if (FAILED(hr)) {
@@ -332,10 +377,9 @@ void CCandidateList::StartUI() {
       MONITORINFO mi = {sizeof(mi)};
       HMONITOR mon = MonitorFromWindow(active, MONITOR_DEFAULTTONEAREST);
       if (GetWindowRect(active, &wr) && GetMonitorInfo(mon, &mi))
-        fullscreen = wr.left <= mi.rcMonitor.left &&
-                     wr.top <= mi.rcMonitor.top &&
-                     wr.right >= mi.rcMonitor.right &&
-                     wr.bottom >= mi.rcMonitor.bottom;
+        fullscreen =
+            wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
+            wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
     }
     nova_diag::LogIfChanged(
         "tsf.StartUI",
@@ -345,7 +389,7 @@ void CCandidateList::StartUI() {
             active ? "yes" : "null", fullscreen ? 1 : 0));
   }
   // pUIElementMgr->UpdateUIElement(uiid);
-  if (_pbShow) {
+  if (!_oopUI && _pbShow) {
     _ui->style() = _style;
     _MakeUIWindow();
     if (!_ui_warmed_up && _ui->hwnd() != nullptr) {
@@ -371,7 +415,16 @@ void CCandidateList::EndUI() {
       emgr->EndUIElement(uiid);
   }
   _uiStarted = false;
-  _DisposeUIWindow();
+  _uiElementQueried = false;
+  _fakeUILess = false;
+  // Hide and reuse the HWND/SwapChain across compositions instead of tearing
+  // down and recreating DComp/DXGI on every single word commit (#1929, #1652).
+  // Reset input position so the next composition never flashes at a stale caret
+  // (#2001).
+  if (_ui) {
+    _ui->Hide();
+    _ui->ResetInputPosition();
+  }
 }
 
 com_ptr<ITfContext> CCandidateList::GetContextDocument() {
@@ -384,6 +437,7 @@ void CCandidateList::_DisposeUIWindow() {
   }
 
   _ui->Destroy();
+  _uiOwnerWnd = nullptr;
 }
 
 void CCandidateList::_DisposeUIWindowAll() {
@@ -394,11 +448,19 @@ void CCandidateList::_DisposeUIWindowAll() {
   // call _ui->Destroy(true) to clean resources
   _ui->Destroy(true);
   _ui_warmed_up = false;
+  _uiOwnerWnd = nullptr;
 }
 
 void CCandidateList::_MakeUIWindow() {
   HWND p = _GetActiveWnd();
-  _ui->Create(p);
+  if (_ui->hwnd() != nullptr && p != _uiOwnerWnd) {
+    _ui->Destroy(false);
+    _uiOwnerWnd = nullptr;
+  }
+  if (_ui->hwnd() == nullptr) {
+    _ui->Create(p);
+    _uiOwnerWnd = p;
+  }
 }
 
 void WeaselTSF::_UpdateUI(const Context& ctx, const Status& status) {
@@ -430,16 +492,12 @@ void WeaselTSF::_DeleteCandidateList() {
 }
 
 void WeaselTSF::_SelectCandidateOnCurrentPage(size_t index) {
-  m_client.SelectCandidateOnCurrentPage(index);
-  // simulate a VK_SELECT presskey to get data back and DoEditSession
-  // the simulated keycode must be the one make TranslateKeycode Non-Zero return
-  // fix me: are there any better ways?
-  INPUT inputs[2];
-  inputs[0].type = INPUT_KEYBOARD;
-  inputs[0].ki = {VK_SELECT, 0, 0, 0, 0};
-  inputs[1].type = INPUT_KEYBOARD;
-  inputs[1].ki = {VK_SELECT, 0, KEYEVENTF_KEYUP, 0, 0};
-  ::SendInput(sizeof(inputs) / sizeof(INPUT), inputs, sizeof(INPUT));
+  // Route mouse selection directly through NovaAction(NOVA_ACT_SELECT), which
+  // commits & responds synchronously over IPC, then run DoEditSession directly.
+  // Removes the fragile ::SendInput(VK_SELECT) hack that Excel drops (#1992).
+  m_client.NovaAction(weasel::NOVA_ACT_SELECT, static_cast<int>(index));
+  if (_pEditSessionContext)
+    _UpdateComposition(_pEditSessionContext);
 }
 
 void WeaselTSF::_HandleMousePageEvent(bool* const nextPage,

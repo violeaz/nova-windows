@@ -3,6 +3,7 @@
 // No D3D device, DXGI swap chain or DirectComposition objects enter the game.
 #include "NovaRenderer.h"
 #include <NovaTheme.h>
+#include <NovaDpiCompat.h>
 #include <NovaDiagLog.h>
 #include <WeaselIPC.h>
 #include <wincodec.h>
@@ -78,9 +79,12 @@ class NovaCompatPanel {
       anchor = {window.left + 32, window.bottom - 160, window.left + 33, window.bottom - 140};
     }
     MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &mi);
+    HMONITOR monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+    GetMonitorInfoW(monitor, &mi);
     const RECT work = mi.rcWork;
-    scale_ = static_cast<float>(GetDpiForWindow(hwnd_)) / 96.0f;
+    UINT dx = 96, dy = 96;
+    nova_win::GetDpiForMonitorCompat(monitor, MDT_EFFECTIVE_DPI, &dx, &dy);
+    scale_ = static_cast<float>(dy) / 96.0f;
     if (scale_ <= 0) scale_ = 1;
     NovaRenderer::Style style;
     style.face = ui_.style().font_face;
