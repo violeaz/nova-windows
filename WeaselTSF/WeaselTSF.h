@@ -4,6 +4,7 @@
 #include "Globals.h"
 #include <WeaselIPC.h>
 #include <WeaselIPCData.h>
+#include <NovaCapsShift.h>
 
 class CCandidateList;
 class CLangBarItemButton;
@@ -118,6 +119,27 @@ class WeaselTSF : public ITfTextInputProcessorEx,
                        BOOL endUI = TRUE);
   BOOL _ShowInlinePreedit(com_ptr<ITfContext> pContext,
                           const std::shared_ptr<weasel::Context> context);
+  void _ShowPendingInlinePreedit(com_ptr<ITfContext> pContext);
+  // Synchronous atomic transaction helpers operating directly on an active
+  // DoEditSession(ec) write lock (eliminates nested async edit-session races).
+  BOOL _StartCompositionSync(TfEditCookie ec, ITfContext* pContext);
+  BOOL _InsertTextSync(TfEditCookie ec,
+                       ITfContext* pContext,
+                       const std::wstring& text);
+  void _EndCompositionSync(TfEditCookie ec,
+                           ITfContext* pContext,
+                           BOOL clear,
+                           BOOL endUI = TRUE);
+  BOOL _ShowInlinePreeditSync(TfEditCookie ec,
+                              ITfContext* pContext,
+                              const std::shared_ptr<weasel::Context>& context);
+  bool _QueryCompositionPositionSync(TfEditCookie ec,
+                                     ITfContext* pContext,
+                                     ITfContextView* pContextView,
+                                     ITfComposition* pComposition,
+                                     bool enhancedPosition,
+                                     bool* needAsyncRetry = nullptr);
+  BOOL _UpdateCompositionWindowSync(TfEditCookie ec, ITfContext* pContext);
   void _UpdateComposition(com_ptr<ITfContext> pContext);
   BOOL _IsComposing();
   BOOL _IsCurrentComposition(ITfComposition* pComposition);
@@ -129,11 +151,25 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   // cleared; the next input takes the new caret. Same as macOS.
   bool _inlinePreedit = false;
   bool _inputRcSet = false;
+  bool _inDoEditSession = false;
+  bool _needSurroundingSync = true;
+  bool _hadExternalEdit = false;
+  bool _focusResetPending = true;
+  bool _justFinishedSelfEdit = false;
+  void _SyncSurroundingContext(ITfContext* pContext);
+  bool _shiftHeld = false;
+  bool _shiftMouseClicked = false;
+  WPARAM _shiftSuppressW = 0;
+  LPARAM _shiftSuppressL = 0;
+  ULONGLONG _shiftSuppressTick = 0;
   RECT _inputRc{};
   // Publish UI data after the composition position has been updated.
   void _FlushPendingUI();
   void _FinalizeComposition();
   void _AbortComposition(bool clear = true);
+  void _LeaveComposition();
+  bool _TakePendingCommit(std::wstring& commit);
+  void _FinishLeave();
 
   /* Language bar */
   HWND _GetFocusedContextWindow();
@@ -177,6 +213,8 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   BOOL _InitThreadFocusSink();
   void _UninitThreadFocusSink();
   DWORD _dwThreadFocusSinkCookie;
+  DWORD _dwActiveLangProfileSinkCookie = TF_INVALID_COOKIE;
+  bool _inCompartmentUpdate = false;
 
   BOOL _InitTextEditSink(com_ptr<ITfDocumentMgr> pDocMgr);
 
@@ -204,6 +242,13 @@ class WeaselTSF : public ITfTextInputProcessorEx,
 
   void _Reconnect();
   std::wstring _GetRootDir();
+  void _InitOutOfProcessUI();
+  void _UninitOutOfProcessUI();
+  void _OnServerSyncUI();
+  static LRESULT CALLBACK _SyncWndProc(HWND hwnd,
+                                       UINT uMsg,
+                                       WPARAM wParam,
+                                       LPARAM lParam);
 
   bool isImmersive() const {
     return (_activateFlags & TF_TMF_IMMERSIVEMODE) != 0;
@@ -217,13 +262,16 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   DWORD _dwTextEditSinkCookie, _dwTextLayoutSinkCookie;
   BYTE _lpbKeyState[256];
   BOOL _fTestKeyDownPending, _fTestKeyUpPending;
+  WPARAM _testKeyDownWParam = 0;
+  ULONGLONG _testKeyDownTick = 0;
+  WPARAM _testKeyUpWParam = 0;
+  ULONGLONG _testKeyUpTick = 0;
 
   void _InitCandidateNotification();
   void _RefreshCandidates();
   static LRESULT CALLBACK _CandidateWindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
   HWND _candidateNotifyWindow = nullptr;
   bool _keyResponsePending = false;
-  bool _inEditSession = false;
   bool _candidateRefreshPending = false;
   void _ResetInputScope();
   void _UpdateInputScope(TfEditCookie cookie);
@@ -251,6 +299,9 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   /* Weasel Related */
   weasel::Client m_client;
   DWORD _activateFlags;
+  bool _oopUI = false;
+  HWND _syncWnd = nullptr;
+  UINT _syncUIMsg = 0;
 
   /* IME status */
   weasel::Status _status;
@@ -263,4 +314,18 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   std::shared_ptr<weasel::Context> _pendingUIContext;
   weasel::Status _pendingUIStatus;
   bool _hasPendingUI = false;
+
+  // Nova: Caps Lock on + single Shift tap turns Caps Lock off and switches back
+  // to Chinese (nova-macos#27, include/NovaCapsShift.h). Returns true when the
+  // key event was consumed by this feature.
+  bool _NovaCapsShift(WPARAM wParam, LPARAM lParam, BOOL* pfEaten);
+  void _NovaCapsShiftAfterKey(WPARAM wParam, LPARAM lParam);
+  nova::CapsShiftTap _novaCapsTap;
+  // Last event fed to _novaCapsTap: OnTestKeyDown + OnKeyDown can deliver the
+  // same key event twice when it is not eaten.
+  WPARAM _novaLastW = 0;
+  LPARAM _novaLastL = 0;
+  // The synthetic Caps Lock press we sent: still expecting its down / up.
+  bool _novaSynthDown = false, _novaSynthUp = false;
+  ULONGLONG _novaSynthTime = 0;
 };

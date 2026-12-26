@@ -16,9 +16,12 @@ class PipeChannelBase {
     std::unique_ptr<char[]> buffer;
     std::unique_ptr<Stream> write_stream;
     bool has_body;
+    bool has_recv_body;
 
     ChannelContext(size_t bs)
-        : buffer(std::make_unique<char[]>(bs)), has_body(false) {}
+        : buffer(std::make_unique<char[]>(bs)),
+          has_body(false),
+          has_recv_body(false) {}
   };
 
   PipeChannelBase(std::wstring&& pn_cmd, size_t bs, SECURITY_ATTRIBUTES* s);
@@ -34,7 +37,11 @@ class PipeChannelBase {
   /* Try to connect for one time */
   HANDLE _TryConnect();
   size_t _WritePipe(HANDLE p, size_t s, char* b);
-  BOOL _Io(HANDLE pipe, void* data, DWORD size, DWORD* transferred, bool write);
+  /* Nova: one read or write. Client pipes are overlapped and give up after
+   * kClientTimeoutMs (returns ERROR_TIMEOUT, the handle must be dropped), so a
+   * stuck NovaServer can no longer freeze the app that is typing
+   * (nova-windows#18). Server pipes stay synchronous. */
+  DWORD _Io(HANDLE pipe, bool write, void* buf, DWORD len, DWORD* done);
   void _FinalizePipe(HANDLE& p);
   void _Receive(HANDLE pipe, LPVOID msg, size_t rec_len);
   /* Try to get a connection from client */
@@ -62,6 +69,23 @@ class PipeChannelBase {
   const size_t buff_size;
   // Thread-local context for buffer and state
   mutable boost::thread_specific_ptr<ChannelContext> context;
+
+ public:
+  // Longest a client waits for one read or write (and in total for a busy
+  // pipe) before treating NovaServer as unavailable.
+  static constexpr DWORD kClientTimeoutMs = 500;
+
+ protected:
+  // Set on the client side (handles opened by _TryConnect are overlapped).
+  bool client_pipe = false;
+  // When the client last gave up on the server. For kClientCooldownMs after
+  // that, calls fail at once instead of each waiting kClientTimeoutMs again
+  // (one key press makes several calls).
+  ULONGLONG gave_up_at = 0;
+  // kClientTimeoutMs in the apps that type (TSF); INFINITE in WeaselDeployer,
+  // whose StartMaintenance / EndMaintenance legitimately wait for a deploy.
+  DWORD client_timeout = kClientTimeoutMs;
+  static constexpr ULONGLONG kClientCooldownMs = 3000;
 
  private:
   /* Security attributes */
@@ -150,6 +174,7 @@ class PipeChannel : public PipeChannelBase {
   char* SendBuffer() const { return _GetContext()->buffer.get() + _MsgSize; }
 
   char* ReceiveBuffer() const { return _GetContext()->buffer.get() + _ResSize; }
+  bool HasReceivedBody() const { return _GetContext()->has_recv_body; }
 
   template <typename _TyHandler>
   bool HandleResponseData(_TyHandler const& handler) {
@@ -180,8 +205,13 @@ class PipeChannel : public PipeChannelBase {
     if (data_sz > buff_size)
       data_sz = buff_size;
 
-    // Never replay a timed-out key: the server may already have processed it.
-    _WritePipe(pipe, data_sz, pbuff);
+    // Never replay a key after a failed write; the server may have processed it.
+    try {
+      _WritePipe(pipe, data_sz, pbuff);
+    } catch (...) {
+      ClearBufferStream();
+      throw;
+    }
     ClearBufferStream();
   }
 

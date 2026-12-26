@@ -96,11 +96,11 @@ class ServerImpl : public CWindowImpl<ServerImpl, CWindow, ServerWinTraits>
   void SetTrayRefreshCallback(std::function<void()> callback) {
     m_trayRefreshCallback = callback;
   }
+  void WithApiLock(std::function<void()> fn);
 
  private:
   void _Finailize();
-  template <typename _Resp>
-  void HandlePipeMessage(PipeMessage pipe_msg, _Resp resp);
+  DWORD HandlePipeMessage(PipeMessage pipe_msg);
 
   std::unique_ptr<PipeServer> channel;
   std::unique_ptr<boost::thread> pipeThread;

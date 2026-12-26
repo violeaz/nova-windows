@@ -2,16 +2,20 @@
 // 换辅助码：在本机重新生成并编译词库。对应 Mac 版 sources/NovaAuxDict.swift。
 //
 // 预编译的词库（data\build）用自然码形码。万象各辅助码版本的词条完全一样，形码只跟字有关，
-// 所以安装包只带一份不含形码的词条表（data\nova_aux\nova_wx.base.txt）和每种形码一张「字 → 形码」表。
-// 用户选了别的形码时：
-//   1. 生成 nova_wx.dict.yaml、nova_wx_jp.dict.yaml，写进用户目录（NovaAuxGen.cpp）。
+// 所以安装包只带一份不含形码的词条表（data\nova_aux\nova_wx.base.txt）和每种形码一张「字
+// → 形码」表： 每种形码是一个辅助码插件（data\plugins\aux-<方案>\codes.tsv，见
+// include/NovaPlugins.h），用户也可以导入别的。 用户选了别的形码时：
+//   1. 生成
+//   nova_wx.dict.yaml、nova_wx_jp.dict.yaml，写进用户目录（NovaAuxGen.cpp）。
 //   2. 用安装目录里的 rime_deployer.exe 编译到临时目录，读它的日志显示进度。
-//   3. 让 WeaselServer 进入维护模式（放开它映射着的词表），把编好的词表换进用户目录的 build\，
+//   3. 让 WeaselServer
+//   进入维护模式（放开它映射着的词表），把编好的词表换进用户目录的 build\，
 //      删掉生成的源文件（约 190 MB），重新部署，再恢复服务。
 //      librime 找不到源文件时直接用 build 里的词表，只重建拼写索引。
 // 换回自然码时删掉用户目录里的词表，回到预编译的那份。
 //
-// Windows 上被映射着的文件不能覆盖也不能删，所以换文件必须在维护模式里做；编译在临时目录，不用停服务。
+// Windows
+// 上被映射着的文件不能覆盖也不能删，所以换文件必须在维护模式里做；编译在临时目录，不用停服务。
 #include <chrono>
 #include <functional>
 #include <mutex>
@@ -19,25 +23,20 @@
 
 namespace nova_aux {
 
-struct Scheme {
-  const wchar_t* id;
-  const wchar_t* name;   // 设置窗口里的名字
-  const char* label;     // 生成文件头里的名字（UTF-8）
-};
-
-constexpr int kSchemeCount = 3;
-extern const Scheme kSchemes[kSchemeCount];
 constexpr int kStageCount = 5;
 extern const wchar_t* const kStages[kStageCount];
 
-// 注册表里记的辅助码（zrm flypy moqi），没设过就是自然码。
+// 注册表里记的辅助码插件 id（aux-zrm aux-flypy
+// …），没设过就是自然码形码（aux-zrm）。
 std::wstring current();
+// 设置里显示的名字（插件的 name），找不到插件时是「自然码形码」。
 std::wstring scheme_name(const std::wstring& id);
 
 // 用的不是自然码，而升级后词条表变了：用户目录里的词表过时了，要重新生成。
 bool needs_rebuild();
 
-// 部署前调用：要重新生成就同步做完（不显示界面）。返回 false 表示做了但失败了。
+// 部署前调用：要重新生成就同步做完（不显示界面）；选着的辅助码插件没了时换回自然码形码。
+// 返回 false 表示做了但失败了。
 bool rebuild_if_needed();
 
 class Builder {
