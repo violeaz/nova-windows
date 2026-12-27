@@ -16,6 +16,7 @@
 #include <NovaOptions.h>
 #include <NovaModelSettings.h>
 #include <NovaPlugins.h>
+#include <NovaPluginMigration.h>
 #include <NovaWireCodec.h>
 
 #define TRANSPARENT_COLOR 0x00000000
@@ -171,6 +172,7 @@ void RimeWithWeaselHandler::Initialize() {
 
   // 1.0.5.4 以前的辅助码设置换成插件 id，正在用的方案记成开（只读写注册表）。
   nova::migrate_plugins();
+  nova::migrate_input_plugins(WeaselUserDataPath());
   m_nova_layout_key.clear();
   m_nova_lshift_schema.clear();
   m_nova_lshift_allowed = true;
@@ -843,7 +845,7 @@ void RimeWithWeaselHandler::_PollNovaModel() {
   auto status = nova::ModelStatus::Unavailable;
   const bool reload = m_nova_model_dirty.exchange(false);
   if (RIME_PROVIDED(api, reload) && RIME_PROVIDED(api, status)) {
-    if (reload) {
+    if (reload && nova::inference_backend() != L"auto") {
       api->reload(nova::model_gpu());
       for (const auto& [id, session] : m_session_status_map)
         rime_api->set_property(session.session_id, "nova_lm_ready", "");

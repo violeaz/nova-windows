@@ -29,16 +29,17 @@ set "GGML_URL=https://github.com/ggml-org/ggml.git"
 set "GGML_SHA=417a024b4fb6bc3116d41af7c067166a039bdf12"
 
 rem Nova repos: tip of branch nova; package.sh copies the Mac working copy over them before each build
-set "NOVA_WINDOWS_URL=https://github.com/nova-ime/nova-windows.git"
+set "NOVA_WINDOWS_URL=https://github.com/violeaz/nova-windows.git"
 set "NOVA_MACOS_URL=https://github.com/nova-ime/nova-macos.git"
 set "NOVA_BRANCH=nova"
+set "NOVA_MACOS_SHA=1fd649233ccd855f848877092db58dd09ff3b230"
 
 rem weasel version (file properties) and Windows SDK
 set "VERSION_MAJOR=1"
 set "VERSION_MINOR=0"
-set "VERSION_PATCH=5"
-set "PRODUCT_VERSION=1.0.5.4-custom-0.1"
-set "FILE_VERSION=1.0.5.4-custom-0.1"
+set "VERSION_PATCH=6"
+set "PRODUCT_VERSION=1.0.6.2"
+set "FILE_VERSION=1.0.6.2"
 set "SDKVER=10.0.22621.0"
 set "PLATFORM_TOOLSET=v143"
 set "BJAM_TOOLSET=msvc-14.3"

@@ -11,6 +11,7 @@
 #include "NovaSettingsWindow.h"
 #include <NovaDpiCompat.h>
 #include <NovaOptions.h>
+#include <NovaPluginMigration.h>
 #include <NovaPlugins.h>
 
 CAppModule _Module;
@@ -133,6 +134,7 @@ int wmain(int argc, wchar_t* argv[]) {
   // Nova：1.0.5.4 以前的辅助码设置换成插件
   // id，正在用的方案记成开（只读写注册表，各做一次）。
   nova::migrate_plugins();
+  nova::migrate_input_plugins(WeaselUserDataPath());
 
   // Nova：插件中心已拆分为独立进程 NovaPlugins.exe；保留旧命令行参数兼容转发。
   if (argc == 2 && IsOption(argv[1], L"/plugins")) {

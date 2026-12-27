@@ -114,11 +114,8 @@ D=output/nova-data
 rm -rf "$D"
 mkdir -p "$D"
 rsync -a --exclude squirrel.yaml --exclude installation.yaml --exclude user.yaml --exclude .DS_Store "$SS/" "$D/"
-if [ -f "$D/lua/nova_learned.lua" ]; then
-  echo "使用上游方案。旧版 windows-schema.patch 仅适用于原共享源码。" >&2
-else
-  bash nova/prepare-windows-schema.sh "$D"
-fi
+bash nova/prepare-windows-schema.sh "$D"
+python3 "${NOVA_PLUGIN_REPO:-../nova-windows-plugins}/bundle.py" "$D/plugins"
 cp output/data/weasel.yaml nova/help.html "$D/"
 xz -dc "$D/nova_aux/nova_wx.base.xz" >"$D/nova_aux/nova_wx.base.txt"
 rm "$D/nova_aux/nova_wx.base.xz"

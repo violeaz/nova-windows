@@ -2,3 +2,6 @@
 # Patches are applied to LF-based shared sources.
 *.patch text eol=lf
 *.sh text eol=lf
+*.bat text eol=crlf
+# A unified diff uses a single space for an empty context line.
+*.patch whitespace=-blank-at-eol

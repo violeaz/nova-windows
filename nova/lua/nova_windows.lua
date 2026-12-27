@@ -9,22 +9,12 @@ local spelling = require("nova_windows_english")
 local english_extra = { youtube=true, twitter=true, codex=true, docker=true }
 local function english_word(raw) return spelling.get(raw) or english_extra[raw] or english.has(raw) end
 
-local single = {
-    a = "啊", b = "不", c = "才", d = "的", e = "呃", f = "发", g = "个",
-    h = "好", i = "吃", j = "就", k = "可", l = "了", m = "吗", n = "你",
-    o = "哦", p = "怕", q = "去", r = "人", s = "三", t = "他", u = "是",
-    v = "这", w = "我", x = "想", y = "有", z = "在",
-}
 local acronyms = require("nova_windows_mixed").acronyms
-local sp_layouts = { "flypy", "mspy", "sogou" }
 local sep = "\31"
 local span_alts = require("nova_windows_alternatives")
 
 local function layout(ctx)
-    for _, name in ipairs(sp_layouts) do
-        if ctx:get_option(name) then return name end
-    end
-    return "zrm"
+    return quanpin.active_layout(ctx)
 end
 
 local function typed(ctx, name)
@@ -60,7 +50,6 @@ local function base_filter(input, env)
     end
     ctx:set_property("nova_windows_tree", "")
     ctx:set_property("nova_windows_base", "")
-    if (ctx:get_property("nova_flush") or "") ~= "" then require("nova_picked").has("", true) end
     sentences.func(input, env)
 end
 
@@ -84,8 +73,7 @@ local function mixed_parts(raw,name,ctx)
     end
     local parts,at={},0
     local layout=ctx:get_option("quanpin") and "quanpin" or name
-    local units=quanpin._tokenize(raw,"",false,layout,nil,ctx:get_option("quanpin_partial"),true,
-        ctx:get_option("shuangpin_partial"),ctx:get_option("english"))
+    local units=quanpin._tokenize(raw,"",false,layout,nil,false,true)
     for _,unit in ipairs(units) do
         local previous=parts[#parts]
         if unit.kind=="n" then
@@ -160,19 +148,30 @@ local function mixed_candidate(env, raw, name, blocks)
             end
         end
     end
+    -- An explicit choice wins over automatic English segmentation.
+    for _,block in ipairs(blocks) do
+        if block.flags:sub(1,1)=="1" then
+            local kept=false
+            for _,part in ipairs(rendered) do
+                if part.start==block.start and part.stop==block.stop and part.text==block.text then kept=true break end
+            end
+            if not kept then return end
+        end
+    end
     return table.concat(out), strong, rendered
 end
 
 local function translate_placeholder(_, seg, env)
     local ctx = env.engine.context
+    if ctx:get_property("nova_layout_type") == "table" then return end
     if seg.start ~= 0 or seg._end ~= #ctx.input or not seg:has_tag("abc") then return end
     local name = layout(ctx)
     local raw = typed(ctx, name)
-    if raw:find("%d") or (not ctx:get_option("quanpin") and single[raw])
+    if raw:find("%d")
         or (ctx:get_option("english") and (remembered.get(raw) or english_word(raw)
             or (not ctx:get_option("quanpin") and mixed_parts(raw, name, env.engine.context)))) then
         -- The upstream sentences filter drops this type. It keeps the filter
-        -- chain alive on an otherwise empty menu, e.g. standalone "d".
+        -- chain alive on an otherwise empty menu for a literal.
         local cand = Candidate("english", 0, seg._end, raw, "")
         cand.quality = -101
         yield(cand)
@@ -185,6 +184,10 @@ local function init(env)
 end
 
 local function filter(input, env)
+    if env.engine.context:get_property("nova_layout_type") == "table" then
+        for cand in input:iter() do yield(cand) end
+        return
+    end
     local ctx = env.engine.context
     local direct=ctx:get_property("nova_direct_commit") or ""
     local prefix=ctx.input.."|"
@@ -204,36 +207,6 @@ local function filter(input, env)
 
     local tree = ctx:get_property("nova_tree_input") == ctx.input and ctx:get_property("nova_tree") or ""
     local blocks = tree_utils.parse_tree(tree)
-    local picked = require("nova_picked")
-    local decoded, aligned = {}, ctx.input:match("^%l+$") and #ctx.input % 2 == 0
-    for _, block in ipairs(blocks) do
-        aligned = aligned and utf8.len(block.text) * 2 == block.stop - block.start
-        decoded[#decoded + 1] = { first = block.start // 2 + 1, last = block.stop // 2,
-            text = block.text, pinned = block.flags:sub(1, 1) == "1", fields = block.fields, flags = block.flags }
-    end
-    -- Group matching decoded text only; never turn a homophone into a learned word.
-    if aligned then
-        local lines = {}
-        local cursor = tonumber(ctx:get_property("nova_cursor") or "")
-        for _, block in ipairs(sentences.merge_picked(decoded)) do
-            local from, stop = (block.first - 1) * 2, block.last * 2
-            local fields = block.fields
-            if not fields or tonumber(fields[2]) ~= from or tonumber(fields[3]) ~= stop then
-                local flags = (block.flags or "0"):gsub("[ofw]", "")
-                if cursor and from < cursor and cursor <= stop then flags = flags .. "f" end
-                fields = { flags .. "a0", from, stop, ctx.input:sub(from + 1, stop), block.text .. sep }
-            end
-            if picked.has(block.text) and not fields[1]:match("^[^a]*"):find("w", 1, true) then
-                fields[1] = fields[1]:gsub("a", "wa", 1)
-            end
-            lines[#lines + 1] = table.concat(fields, "\t")
-        end
-        local learned_tree = table.concat(lines, "\n")
-        if learned_tree ~= tree then
-            set_tree(ctx, learned_tree)
-            blocks = tree_utils.parse_tree(learned_tree)
-        end
-    end
     local preserve = false
     for _, block in ipairs(blocks) do
         if block.flags:sub(1, 1) == "1" then preserve = true break end
@@ -247,14 +220,14 @@ local function filter(input, env)
     end
     local complete = first and first._end == #ctx.input and not text:find("[a-zA-Z]")
     local name = layout(ctx)
+    -- A speculative mixed_tree() can also serialize its own focus list. Only
+    -- publish that list if the corresponding tree becomes the active result.
+    local saved_focus=tonumber(ctx:get_property("nova_cursor")) and (ctx:get_property("nova_focus_alts") or "")
     local suggestion, promote, kind, mixed
     if not (first and first.type == "nova_phrase") then
         if not ctx:get_option("quanpin") or typed(ctx,name):find("%d") then
             local raw = typed(ctx, name)
-            suggestion = not preserve and single[raw]
-            if suggestion then
-                promote, kind = true, "nova_single"
-            elseif ctx:get_option("english") or raw:find("%d") then
+            if ctx:get_option("english") or raw:find("%d") then
                 suggestion, promote, mixed = mixed_candidate(env, raw, name, blocks)
                 if suggestion then promote, kind = promote or not complete, "nova_mixed" end
                 if suggestion and (raw ~= "ai" and raw ~= "ui" and acronyms[raw]
@@ -283,6 +256,10 @@ local function filter(input, env)
             suggestion,promote,kind,mixed=whole,true,"nova_mixed",nil
         end
     end
+    if not preserve then
+        local learned,parts=require("nova_windows_memory").recall(ctx,blocks)
+        if learned then suggestion,promote,kind,mixed=learned,true,"nova_phrase",parts end
+    end
     -- All optional Windows additions share one gate. Explicit word focus is a
     -- manual request and remains available while automatic suggestions are off.
     local automatic=ctx:get_property("nova_suggestions_waiting")~="1"
@@ -291,6 +268,7 @@ local function filter(input, env)
     for _,block in ipairs(blocks) do
         if block.flags:find("f",1,true) then focused=true break end
     end
+    local cycling=span_alts.cycle_index(ctx)
     local offer=automatic or focused
     local out={}
     if suggestion and (suggestion ~= text or (mixed and promote)
@@ -308,7 +286,7 @@ local function filter(input, env)
             out[#out+1]=candidate
         elseif first then
             local changed,whole=false,false
-            if offer and #blocks>0 then
+            if offer and not focused and #blocks>0 then
                 if mixed then
                     for _,part in ipairs(mixed) do
                         if part.text:find("[A-Za-z]") then
@@ -330,42 +308,52 @@ local function filter(input, env)
         end
     end
     if first then out[#out+1]=first end
-    -- The host releases this gate after typing has stopped. Native candidates,
-    -- the first result continue to update while it is closed.
-    local abbreviated={}
-    if offer and not preserve and not ctx:get_option("quanpin") and ctx:get_option("shuangpin_partial")
-        and ctx.input:find("V",1,true) and out[1] and not out[1].text:find("[A-Za-z]") then
-        local tree=tree_utils.parse_tree(ctx:get_property("nova_tree") or "")
-        local offered=0
-        for cand in iter,translation do
-            abbreviated[#abbreviated+1]=cand
-            if cand._end==#ctx.input and span_alts.add(tree,out[1].text,cand.text,ctx.input,"j",nil,automatic) then offered=offered+1 end
-            if #abbreviated>=8 or offered>=4 then break end
-        end
-        if offered>0 then set_tree(ctx,span_alts.serialize(tree)) end
+    if saved_focus and not (promote and mixed and suggestion)
+        and ctx:get_property("nova_focus_alts")~=saved_focus then
+        ctx:set_property("nova_focus_alts",saved_focus)
     end
-    if offer and not preserve and not ctx:get_option("quanpin") and not english_word(typed(ctx,name)) then
+    -- Re-anchor plugin proposals after the final mixed/learned segmentation.
+    -- Only the native review filter can keep or discard these alternatives.
+    local proposals=ctx:get_property("nova_review_proposals") or ""
+    if offer and not cycling and not preserve and proposals~="" and out[1] and not english_word(typed(ctx,name)) then
         local tree=tree_utils.parse_tree(ctx:get_property("nova_tree") or "")
-        if #tree>0 and out[1] then
-            local corrections=require("nova_windows_typos").query(env,typed(ctx,name),name,
-                ctx:get_option("shuangpin_neighbor"),ctx:get_option("shuangpin_transpose"))
-            local changed=false
-            for _,alt in ipairs(corrections) do
-                if span_alts.add(tree,out[1].text,alt.text,ctx.input,alt.kind,alt.code,automatic) then changed=true end
-            end
-            if changed then set_tree(ctx,span_alts.serialize(tree)) end
+        local changed=false
+        for marker,code,word in proposals:gmatch("([ns])\t([a-z;]+)\t([^\n]+)") do
+            if span_alts.add(tree,out[1].text,word,ctx.input,marker,code,automatic) then changed=true end
         end
+        if changed then set_tree(ctx,span_alts.serialize(tree)) end
     end
-    -- Literal ui is a single-span alternative. Context review decides whether
-    -- to show it in the overview; focusing the word always permits lookup.
+    -- Focused spellings are already paginated in nova_sentences. Keep the
+    -- overview-only UI hint and the reverse lookup for recalled English here.
     if offer and ctx:get_option("english") and not ctx:get_option("quanpin") then
         local raw=typed(ctx,name)
         local offsets={}
         for offset in (ctx:get_property("nova_qp_map") or ""):gmatch("%d+") do offsets[#offsets+1]=tonumber(offset) end
         local tree=tree_utils.parse_tree(ctx:get_property("nova_tree") or "")
         local changed=false
+        -- A recalled English spelling must remain reversible through the
+        -- same native Chinese dictionary used before the preference existed.
         for _,block in ipairs(tree) do
-            if block.flags:sub(1,1)~="1" and not block.text:find("[A-Za-z]")
+            -- Returning to the original mixed spelling may rebuild a bare
+            -- English block. Restore its Chinese alternatives on that row.
+            if block.flags:find("f",1,true) and (not cycling or (cycling==0 and #block.fields==5))
+                and block.text:find("[A-Za-z]") then
+                local code=ctx.input:sub(block.start+1,block.stop)
+                local segment=Segment(0,#code);segment.tags=Set { "abc" }
+                local choices=env.translator:query(code,segment)
+                local offered,examined=0,0
+                if choices then for cand in choices:iter() do
+                    if cand._end==#code and not cand.text:find("[A-Za-z]")
+                        and span_alts.push(block,cand.text,block.start,block.stop,"",nil,false) then
+                        changed=true;offered=offered+1
+                    end
+                    examined=examined+1
+                    if offered>=6 or examined>=16 then break end
+                end end
+            end
+        end
+        for _,block in ipairs(tree) do
+            if not focused and block.flags:sub(1,1)~="1" and not block.text:find("[A-Za-z]")
                 and utf8.len(block.text)*2==block.stop-block.start then
                 for at=block.start,block.stop-2,2 do
                     local a,b=offsets[at+1],offsets[at+3]
@@ -378,7 +366,6 @@ local function filter(input, env)
         if changed then set_tree(ctx,span_alts.serialize(tree)) end
     end
     for _,cand in ipairs(out) do yield(cand) end
-    for _,cand in ipairs(abbreviated) do if cand.text~=suggestion then yield(cand) end end
     for cand in iter,translation do
         if cand.text~=suggestion then yield(cand) end
     end

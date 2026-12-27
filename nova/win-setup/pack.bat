@@ -11,7 +11,7 @@ set "OUT=%W%\output"
 
 set "VERSION=%~1"
 if not defined VERSION set "VERSION=%NOVA_VERSION%"
-if not defined VERSION set "VERSION=1.0.5"
+if not defined VERSION set "VERSION=1.0.6.2"
 
 set "VI_VERSION=%~2"
 if not defined VI_VERSION set "VI_VERSION=%NOVA_VI_VERSION%"

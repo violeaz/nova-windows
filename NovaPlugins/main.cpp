@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "NovaPluginsAppWindow.h"
 #include <NovaOptions.h>
+#include <NovaPluginMigration.h>
 #include <WeaselUtility.h>
 
 namespace {
@@ -58,6 +59,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
   const HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
   CreateDirectoryW(WeaselUserDataPath().c_str(), NULL);
   nova::migrate_plugins();
+  nova::migrate_input_plugins(WeaselUserDataPath());
 
   const std::wstring import_path = ParseImportArgument();
   const int ret = nova_plugins_app::RunApp(import_path);

@@ -48,19 +48,24 @@ C:\nova\nova-windows\nova\win-setup\setup.bat
 - 升级依赖：改 `versions.bat`，删掉 `C:\nova` 下对应的目录，重跑 `setup.bat`。
 
 
-## 本地定制版
+## 本地定制版 1.0.6.2
 
-此 `nova` 分支基于上游 1.0.5.4，版本为 `1.0.5.4-custom-0.1`。云联想版独立位于 `nova-cloudpinyin` 分支。本分支没有云请求、引擎设置或云候选界面。
+本地版合并了 nova-ime/nova-windows 的 f11c45f，共享源码固定为 nova-ime/nova-macos 的 1fd649233ccd855f848877092db58dd09ff3b230。云联想代码仍在独立的 nova-cloudpinyin 分支。
 
-保留双拼中英混输、单键字词、简拼、邻键/顺序纠错、候选自动显示与 0～5 秒延迟、小键盘数字编辑、英文词与缩写记忆、个人词库上下文分词、CPU/GPU 重载及游戏候选框和 IPC 超时修复。模型路径列表维持禁用的待办状态。
+本地 Windows 构建使用已有的 build/nova-upstream 依赖缓存、Visual Studio 2022 或更新版本的 C++ 工具链、Vulkan SDK、Git for Windows、Python 3.11 以上和 NSIS。独立的 nova-windows-plugins 仓库与本仓库并排放置。准备官方 1.0.6.2 安装包，仅用其中经 SHA-256 校验的词典、模型、原版共享方案和资源。以下命令均在仓库根目录运行。
 
-`nova_windows_tree.lua` 提供共用词块解析；`nova_windows_events.lua` 处理本地候选刷新和提交后的英文词与缩写记忆。TSF 的输入框类型检查仅保护本地记忆，失败或私有输入框中不学习；候选计时器和通知不依赖它。
+    python -X utf8 nova/win-setup/build-local-engine.py --shared ..\nova-macos --jobs 6
+    Copy-Item build/compat-engine/rime-install/include/rime*.h include/
+    Copy-Item build/compat-engine/rime-install/lib/rime.lib lib64/
+    .\nova\win-setup\build-local-windows.ps1 -MacRoot ..\nova-macos
+    python -X utf8 nova/win-setup/package-local.py .\Nova-1.0.6.2-official.exe --makensis "D:\Program Files\NSIS\makensis.exe"
 
-共享方案修改保存在 `nova/windows-schema.patch`，UI 修改保存在 `nova-ui-windows.patch`，模型修改保存在 `nova-lm-windows.patch`。构建脚本对上游组件应用补丁，不能只替换打包目录里的 Lua。
+最后一步要求新的暂存目录，默认 build/package-1.0.6.2。可用 --stage 另选位置，--plugins 指定插件仓库。脚本在 archives 中生成本地未签名安装包和可单独导入的纠错插件，解包后逐文件比对有效载荷。--stage-only 只生成测试目录。
 
-回归入口：`python test/nova_windows_input.py --package <暂存目录>`；输出命令验证词库重启持久化。`--model-review` 检查 CPU/GPU 重载与筛选；`--model-smoothness` 使用独立数据副本评估弱缩写候选。`test/nova_suggestion_delay.cpp`、`test/nova_layout.cpp`、`test/nova_input_scope.cpp` 分别验证计时、原版布局及输入范围隐私保护。所有测试使用独立配置，安装后的实际游戏/应用显示仍需实测。
+prepare-windows-schema.sh 将 windows-schema.patch、windows-hooks.patch 应用到指定版本的共享方案，同时更新源配置与预编译配置。nova-ui-windows.patch 负责 Windows 界面适配，nova-lm-windows.patch 在上游 GPU 补丁之后应用。插件构建会核对十个上游原包、清单和自有插件文件的摘要。
 
+双拼单键、简拼混输、简拼备选、末词备选使用官方插件。sp-context-typos 在标准宿主上只提供词块备选，在本地版上通过可选接口提交最多 12 个建议，宿主校验长度、字符和标记并执行上下文评分。已选词、原始首选和个人词库仍由宿主管理。中英混合分词、可编辑数字、延迟与隐私保护同样留在宿主。
 
-混合输入优先保持完整音节边界。可用 `lua test/nova_mixed_boundaries.lua` 检查分词边界。
+### 回归检查
 
-英文原词使用回车提交满三次后保留拼写。`test/nova_literal_words.py` 随输入回归验证学习门槛、词块边界、数字、隐私限制和重启召回，使用独立的合成词库。
+运行 python -X utf8 test/nova_windows_input.py --package build/package-1.0.6.2 并按输出的 --persist 命令验证重启召回。可选 --gpu 使用 Vulkan。--upstream-plugins 验证七种双拼、末尾简拼、末词备选和五笔，--model-review 验证 CPU/Vulkan 重载和筛选，--model-smoothness 在独立副本中评分。test/nova_plugin_migration.cpp、test/nova_suggestion_delay.cpp、test/nova_input_scope.cpp、test/nova_pipe_timeout.cpp 和 test/nova_compat_panel.cpp 分别覆盖旧开关、停顿、隐私、进程通信和软件候选窗。所有用户数据测试使用合成数据和隔离目录。实际应用与游戏内的 TSF 行为需要安装后验证。

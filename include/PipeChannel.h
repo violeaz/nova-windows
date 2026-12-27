@@ -73,7 +73,7 @@ class PipeChannelBase {
  public:
   // Longest a client waits for one read or write (and in total for a busy
   // pipe) before treating NovaServer as unavailable.
-  static constexpr DWORD kClientTimeoutMs = 4000;
+  static constexpr DWORD kClientTimeoutMs = 500;
 
  protected:
   // Set on the client side (handles opened by _TryConnect are overlapped).

@@ -134,8 +134,8 @@ struct Window {
   HWND stages[nova_aux::kStageCount] = {};
   HWND manage = NULL, manage_hint = NULL;
 
-  HWND toggles[std::size(nova::kToggles)] = {};
-  HWND model_device = NULL, model_status = NULL;
+  HWND toggles[nova::kCoreToggleCount] = {};
+  HWND model_reload = NULL, model_status = NULL;
   HWND automatic_suggestions = NULL, suggestion_delay = NULL, suggestion_delay_value = NULL;
   HWND hotkeys[std::size(nova::kHotkeys)] = {};
   HWND hotkey_status = NULL;
@@ -218,10 +218,8 @@ const wchar_t* model_status_message(nova::ModelStatus status) {
 }
 
 void reload_model() {
-  if (!nova::set_model_gpu(ComboBox_GetCurSel(g->model_device) == 1)) {
-    SetWindowTextW(g->model_status, L"无法保存模型设置。");
+  if (nova::inference_backend() == L"auto")
     return;
-  }
   weasel::Client client;
   if (!client.Connect()) {
     SetWindowTextW(g->model_status, L"设置已保存，输入法服务启动后生效。");
@@ -422,6 +420,12 @@ void show_page(int page) {
 
 void select_page(int page) {
   show_page(page);
+  if (page == kModelPage) {
+    SetWindowTextW(g->model_status, model_status_message(nova::model_status()));
+    SetTimer(g->hwnd, kModelTimer, 250, nullptr);
+  } else {
+    KillTimer(g->hwnd, kModelTimer);
+  }
 }
 
 std::wstring w(const std::string& s) {
@@ -1283,12 +1287,17 @@ void sync_backend_ui(bool dirty_hint = false) {
     custom_dev = true;
   }
   ComboBox_SetCurSel(g->backend_combo, sel);
+  EnableWindow(g->model_reload, cur_mode != L"auto");
 
   const auto install_dir = deployer_dir();
   const auto vk_dll = nova::gpu::FindVulkanBackendDll(install_dir);
   std::wstring msg;
   if (dirty_hint)
-    msg += L"已保存，点击「重启服务使生效」后切换。\r\n";
+    msg += L"设置已保存。\r\n";
+  if (cur_mode == L"auto")
+    msg += L"重启服务后，Nova 会根据模型自动选择推理设备。\r\n";
+  else
+    msg += L"点击「重载内置模型」切换 CPU / GPU。更换显卡优先级后请重启服务。\r\n";
   if (custom_dev)
     msg += L"当前自定义设备策略：" + cur_dev + L"。\r\n";
 
@@ -1346,8 +1355,8 @@ void restart_nova_server() {
   if (g->backend_status) {
     const INT_PTR code = reinterpret_cast<INT_PTR>(ret);
     if (code > 32) {
-      SetWindowTextW(g->backend_status,
-                     L"已重启 Nova 服务，新后端将在模型加载时生效。");
+      SetWindowTextW(g->backend_status, L"已请求重启服务，模型加载后显示实际设备。");
+      SetTimer(g->hwnd, kModelTimer, 250, nullptr);
     } else {
       SetWindowTextW(
           g->backend_status,
@@ -1444,47 +1453,47 @@ void build() {
   g->layout_div_manage = divider(kLayoutPage, x, top, wd);
   g->manage_hint = mute(
       label(kLayoutPage,
-            L"双拼简拼、邻键/顺序纠错、模糊音、五笔/"
-            L"小众双拼、更多辅助码与键位均可在「Nova 插件中心」在线一键安装",
+            L"在插件中心管理双拼简拼、纠错和末词备选，也可以安装模糊音、五笔和更多辅助码。",
             x, top, wd, 40));
   // 主操作按钮：蓝色自绘（draw_accent_button）。
   g->manage =
       add(kLayoutPage, L"BUTTON", L"打开插件中心…",
           BS_OWNERDRAW | WS_TABSTOP | WS_GROUP, x, top, 136, 28, IDC_MANAGE);
 
-  // 选项
-  // 通用开关之后是全拼补全和模糊音。
+  // 本体开关与插件分开。旧开关只用于首次升级和清除旧方案状态。
   const wchar_t* toggle_names[] = {
       L"全角字符",
       L"中文状态下用英文标点",
-      L"中英混输：英文整词、常用缩写及缩写记忆",
-      L"双拼简拼：声母也参与整词解码",
-      L"双拼邻键纠错：提供相邻键误按的备选",
-      L"双拼顺序纠错：提供相邻字母颠倒的备选",
-      L"末尾声母简拼：句末单个声母也出字",
-      L"始终列出最后一个词的备选",
-      L"全拼补全：没打完也出候选",
-      L"模糊音：平翘舌（zh/z、ch/c、sh/s）",
-      L"模糊音：前后鼻音（an/ang、en/eng、in/ing、ian/iang、uan/uang）",
-      L"模糊音：n/l",
-      L"模糊音：f/h",
-      L"模糊音：r/l"};
-  static_assert(std::size(toggle_names) == std::size(nova::kToggles));
+      L"中英混输（英文整词、常用缩写与缩写记忆）"};
+  static_assert(std::size(toggle_names) == nova::kCoreToggleCount);
   int y = top;
-  for (size_t i = 0; i < std::size(nova::kToggles); ++i) {
-    if (i == 8) {
-      y += 6;
-      label(kLocalPage, L"全拼（只在全拼下生效，默认关）", x, y, wd, 20, true);
-      y += 24;
-    }
+  label(kLocalPage, L"字符与中英混输", x, y, wd, 20, true);
+  y += 26;
+  for (size_t i = 0; i < std::size(toggle_names); ++i) {
     g->toggles[i] = add(kLocalPage, L"BUTTON", toggle_names[i],
-                        BS_AUTOCHECKBOX | WS_TABSTOP, x + (i >= 8 ? 8 : 0), y,
-                        wd - 8, 24, IDC_TOGGLE + (int)i);
-    y += 24;
-
+                        BS_AUTOCHECKBOX | WS_TABSTOP, x, y, wd, 24,
+                        IDC_TOGGLE + (int)i);
+    y += 28;
   }
+  y += 8;
+  divider(kLocalPage, x, y, wd);
+  y += 14;
+  label(kLocalPage, L"输入插件", x, y, wd, 20, true);
+  y += 26;
+  mute(label(kLocalPage,
+             L"双拼单键出字默认开启。简拼混输、末词备选、邻键和顺序纠错可在插件中心开启。"
+             L"纠错插件支持分别设置邻键和顺序纠错。", x, y, wd, 46));
+  y += 50;
+  add(kLocalPage, L"BUTTON", L"打开插件中心…", BS_OWNERDRAW | WS_TABSTOP, x,
+      y, 136, 28, IDC_OPTIONS_MANAGE);
+  y += 42;
+  divider(kLocalPage, x, y, wd);
+  const int cursor_top = y + 14;
+
   y = top;
-  g->automatic_suggestions = add(kOptionsPage, L"BUTTON", L"自动显示新增备选",
+  label(kOptionsPage, L"纠错和缩写备选", x, y, wd, 20, true);
+  y += 26;
+  g->automatic_suggestions = add(kOptionsPage, L"BUTTON", L"自动显示备选",
       BS_AUTOCHECKBOX | WS_TABSTOP, x, y, 160, 24, IDC_AUTO_SUGGESTIONS);
   label(kOptionsPage, L"停顿时间", x + 165, y + 3, 76);
   g->suggestion_delay = add(kOptionsPage, TRACKBAR_CLASSW, L"",
@@ -1496,18 +1505,10 @@ void build() {
   SendMessageW(g->suggestion_delay, TBM_SETPAGESIZE, 0, 5);
   g->suggestion_delay_value = label(kOptionsPage, L"", x + 450, y + 3, 72);
   y += 36;
-  mute(label(kOptionsPage, L"停顿 0～5 秒后显示简拼、纠错及缩写备选，0 秒立即显示。"
-        L"关闭后，点击词块或用 Tab 选词时才提供。普通候选不受影响。", x, y, wd, 40));
-  y += 40;
-  y += 12;
   mute(label(kOptionsPage,
-             L"双拼简拼、邻键/顺序纠错、模糊音、五笔/"
-             L"小众双拼、更多辅助码与键位均可在「Nova 插件中心」在线一键安装",
-             x, y, wd, 40));
-  y += 44;
-  add(kOptionsPage, L"BUTTON", L"打开插件中心…", BS_OWNERDRAW | WS_TABSTOP, x,
-      y, 136, 28, IDC_OPTIONS_MANAGE);
-  y += 40;
+             L"仅影响纠错和缩写备选。停顿时间可设为 0～5 秒，每步 0.1 秒，0 秒立即显示。"
+             L"关闭后，可点击词块或用 Tab 选词查看。", x, y, wd, 46));
+  y += 54;
   divider(kOptionsPage, x, y, wd);
   y += 12;
   // 输入框与按键：前端自己处理的开关（nova-macos#26、#27），都默认关。
@@ -1575,37 +1576,41 @@ void build() {
   }
   place_style();
 
-  y = top + 390;
-  // 候选里的光标移动：每个动作一个下拉框，两列。两个动作不能用同一组键，选了被占着的会退回去并提示。
-  y += 8;
+  y = cursor_top;
   label(kLocalPage, L"候选里的光标移动", x, y, wd, 20, true);
-  y += 24;
+  y += 26;
+  constexpr int column_width = (kW - 20) / 2;
+  constexpr int row_height = 60;
   for (size_t i = 0; i < std::size(nova::kHotkeys); ++i) {
     const auto& a = nova::kHotkeys[i];
-    const int cx = x + (int)(i % 2) * 235, cy = y + (int)(i / 2) * 48;
-    label(kLocalPage, a.name, cx, cy, 225, 18);
+    const int cx = x + (int)(i % 2) * (column_width + 20);
+    const int cy = y + (int)(i / 2) * row_height;
+    label(kLocalPage, a.name, cx, cy, column_width, 20);
     g->hotkeys[i] = add(kLocalPage, WC_COMBOBOXW, L"",
-                        CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, cx, cy + 18,
-                        225, 160, IDC_HOTKEY + (int)i);
+                        CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, cx, cy + 22,
+                        column_width, 160, IDC_HOTKEY + (int)i);
     for (size_t k = 0; k < a.preset_count; ++k)
       ComboBox_AddString(g->hotkeys[i], a.presets[k].name);
   }
-  y += 2 * 48;
-  g->hotkey_status = label(kLocalPage, L"", x, y, wd, 18);
-  y += 20;
+  y += (int)((std::size(nova::kHotkeys) + 1) / 2) * row_height;
+  g->hotkey_status = label(kLocalPage, L"", x, y, wd, 44);
+
   label(kModelPage, L"内置模型", x, top, wd, 20, true);
   label(kModelPage, L"推理设备", x, top + 35, 90);
-  g->model_device = add(kModelPage, WC_COMBOBOXW, L"",
-                        CBS_DROPDOWNLIST | WS_TABSTOP, x + 94, top + 31,
-                        220, 100);
-  ComboBox_AddString(g->model_device, L"CPU");
-  ComboBox_AddString(g->model_device, L"GPU（Vulkan）");
-  ComboBox_SetCurSel(g->model_device, nova::model_gpu() ? 1 : 0);
-  add(kModelPage, L"BUTTON", L"重载内置模型", BS_PUSHBUTTON | WS_TABSTOP,
-      x, top + 72, 128, 30, IDC_MODEL_RELOAD);
+  g->backend_combo = add(kModelPage, WC_COMBOBOXW, L"",
+                         CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP,
+                         x + 94, top + 31, wd - 94, 180, IDC_INFERENCE_BACKEND);
+  for (const auto& c : kBackendChoices)
+    ComboBox_AddString(g->backend_combo, c.label);
+  g->model_reload = add(kModelPage, L"BUTTON", L"重载内置模型",
+                        BS_PUSHBUTTON | WS_TABSTOP, x, top + 72, 128, 30,
+                        IDC_MODEL_RELOAD);
+  g->backend_restart = add(kModelPage, L"BUTTON", L"重启服务",
+                           BS_PUSHBUTTON | WS_TABSTOP, x + 140, top + 72, 110,
+                           30, IDC_BACKEND_RESTART);
   g->model_status = label(kModelPage, model_status_message(nova::model_status()),
-                          x, top + 110, wd, 34);
-
+                          x, top + 116, wd, 32);
+  g->backend_status = mute(label(kModelPage, L"", x, top + 154, wd, 228));
 
   // 外观：主题选择和编辑器，见 NovaThemeUI.cpp。
   nova_theme_ui::Fonts fonts;
@@ -1666,19 +1671,6 @@ void build() {
   add(kAdvancedPage, L"BUTTON", L"导出日志", BS_PUSHBUTTON | WS_TABSTOP, x,
       top + 282, 160, 30, IDC_EXPORT_LOGS);
   g->export_status = label(kAdvancedPage, L"", x, top + 324, wd, 60);
-
-  divider(kAdvancedPage, x, top + 392, wd);
-  label(kAdvancedPage, L"推理后端（可选，默认 CPU）", x, top + 404, wd, 20,
-        true);
-  g->backend_combo = add(kAdvancedPage, WC_COMBOBOXW, L"",
-                         CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP,
-                         x, top + 430, 360, 200, IDC_INFERENCE_BACKEND);
-  for (const auto& c : kBackendChoices)
-    ComboBox_AddString(g->backend_combo, c.label);
-  g->backend_restart = add(kAdvancedPage, L"BUTTON", L"重启服务使生效",
-                           BS_PUSHBUTTON | WS_TABSTOP, x + 370, top + 428, 130,
-                           28, IDC_BACKEND_RESTART);
-  g->backend_status = mute(label(kAdvancedPage, L"", x, top + 464, wd, 64));
 
   // 关于
   label(kAboutPage, L"Nova 星语输入法", x, top, wd, 24, true);
@@ -1917,8 +1909,14 @@ LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           break;
         const int sel = ComboBox_GetCurSel(g->backend_combo);
         if (sel >= 0 && sel < (int)std::size(kBackendChoices)) {
-          nova::set_inference_backend(kBackendChoices[sel].mode);
-          nova::set_gpu_device(kBackendChoices[sel].device);
+          const auto& choice = kBackendChoices[sel];
+          if (!nova::set_model_gpu(wcscmp(choice.mode, L"vulkan") == 0)) {
+            sync_backend_ui();
+            SetWindowTextW(g->backend_status, L"无法保存模型设置。");
+            return 0;
+          }
+          nova::set_inference_backend(choice.mode);
+          nova::set_gpu_device(choice.device);
           sync_backend_ui(true);
         }
         return 0;

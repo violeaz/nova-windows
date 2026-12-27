@@ -11,7 +11,7 @@ rem Layout:
 rem   dl\            downloaded archives     tools\    7zr.exe, user-config.jam for b2
 rem   deps\boost_*   boost (x64 and x86 static libs)
 rem   src\ggml  src\librime  src\librime-lua  src\librime-octagram
-rem   ggml-install\  ggml static libs
+rem   ggml-install\  ggml dynamic CPU backends and optional Vulkan
 rem   nova-windows\  this repo (weasel fork)  nova-macos\  nova-lm and nova-ui sources
 setlocal EnableExtensions
 if not defined NOVA_ROOT set "NOVA_ROOT=C:\nova"
@@ -58,9 +58,7 @@ if not exist "%R%\nova-windows\.git" (
   %GIT% clone -q --depth 1 -b %NOVA_BRANCH% "%NOVA_WINDOWS_URL%" "%R%\nova-windows" || goto fail
   %GIT% -C "%R%\nova-windows" submodule update -q --init --depth 1 plum || goto fail
 )
-if not exist "%R%\nova-macos\.git" (
-  %GIT% clone -q --depth 1 -b %NOVA_BRANCH% "%NOVA_MACOS_URL%" "%R%\nova-macos" || goto fail
-)
+call :clone "%NOVA_MACOS_URL%" "%R%\nova-macos" %NOVA_MACOS_SHA% || goto fail
 
 echo [setup] == librime deps
 if not exist "%R%\src\librime\.nova-deps-ok" (
@@ -72,8 +70,11 @@ if not exist "%R%\src\librime\plugins\lua" mklink /j "%R%\src\librime\plugins\lu
 if not exist "%R%\src\librime\plugins\octagram" mklink /j "%R%\src\librime\plugins\octagram" "%R%\src\librime-octagram" >nul || goto fail
 
 echo [setup] == ggml
-if not exist "%R%\ggml-install\bin\ggml.dll" call :ggml || goto fail
-if not exist "%R%\ggml-install\bin\ggml.dll" goto fail
+set "GGML_NEED_BUILD=0"
+for %%f in (ggml.dll ggml-base.dll ggml-cpu-x64.dll) do if not exist "%R%\ggml-install\bin\%%f" set "GGML_NEED_BUILD=1"
+if "%NOVA_GGML_VULKAN%"=="1" if not exist "%R%\ggml-install\bin\ggml-vulkan.dll" set "GGML_NEED_BUILD=1"
+if "%GGML_NEED_BUILD%"=="1" call :ggml || goto fail
+for %%f in (ggml.dll ggml-base.dll ggml-cpu-x64.dll) do if not exist "%R%\ggml-install\bin\%%f" goto fail
 
 echo [setup] == build
 call "%~dp0build.bat" || goto fail

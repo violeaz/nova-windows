@@ -1,6 +1,6 @@
 """Windows package integration regressions using an isolated user profile.
 
-Run: python test/nova_windows_input.py --package build/package-1.0.5.4-custom-0.1
+Run: python test/nova_windows_input.py --package build/package-1.0.6.2
 Then run the printed --persist command to verify learning across engine restarts.
 No installed IME, registry preferences, or personal dictionaries are changed.
 """
@@ -12,13 +12,17 @@ sys.stderr.reconfigure(encoding='utf-8')
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--package', type=Path, required=True)
 parser.add_argument('--persist', type=Path)
+parser.add_argument('--gpu', action='store_true', help='Use Vulkan for the input suite')
 parser.add_argument('--model-review', action='store_true')
 parser.add_argument('--model-smoothness', action='store_true')
+parser.add_argument('--upstream-plugins', action='store_true')
+parser.add_argument('--arrow-focus', action='store_true', help='Check focused navigation, paging and commits')
 args = parser.parse_args()
 stage = args.package.resolve()
 root = Path(__file__).resolve().parents[1]
 persist = args.persist is not None
 user = args.persist.resolve() if persist else root/('build/input-regression-'+str(os.getpid())+'-'+str(time.time_ns()))
+print('Isolated profile',user,flush=True)
 if not persist:
     shutil.copytree(stage/'nova-data/build',user/'build')
     schema=user/'build/nova.schema.yaml'
@@ -26,7 +30,10 @@ if not persist:
     # model scores remain unchanged. Previous test commits must not bias cases.
     schema.write_text(schema.read_text(encoding='utf-8').replace('nova_lm:\n','nova_lm:\n  debug: true\n'),encoding='utf-8')
 import nova_literal_words
-if not persist: nova_literal_words.prepare(user)
+import nova_learned_migration
+if not persist:
+    nova_literal_words.prepare(user)
+    nova_learned_migration.prepare(user)
 dll_search=os.add_dll_directory(str(stage))
 dll=stage/'rime.dll'
 data=stage/'nova-data'
@@ -86,22 +93,63 @@ def commit(key=32):
     o=init(Commit())
     if not r.RimeGetCommit(sid,c.byref(o)): return None
     text=o.text.decode(); r.RimeFreeCommit(c.byref(o)); return text
-def reset(name):
+def enable_plugins(*hooks, shuangpin_partial=False, shuangpin_neighbor=False, shuangpin_transpose=False, single=True):
+    def dirs(ids):
+        return '\n'.join((data/'plugins'/name).as_posix()+'/' for name in ids).encode()
+    keymaps = ['sp-single-letter'] if single else []
+    hooks = list(hooks)
+    if shuangpin_partial:
+        keymaps.append('sp-mixed')
+    if shuangpin_neighbor or shuangpin_transpose:
+        hooks.append('sp-context-typos')
+        path = user/'plugin_settings/sp-context-typos.tsv'
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f'neighbor\t{int(shuangpin_neighbor)}\ntranspose\t{int(shuangpin_transpose)}\n',encoding='utf-8')
+    r.RimeSetProperty(sid,b'nova_user_lua_dir',(user.as_posix()+'/').encode())
+    r.RimeSetProperty(sid,b'nova_keymap_dirs',dirs(keymaps))
+    r.RimeSetProperty(sid,b'nova_hooks',dirs(hooks))
+    stamp = (tuple(keymaps),tuple(hooks),shuangpin_neighbor,shuangpin_transpose)
+    if getattr(enable_plugins, 'stamp', None) != stamp:
+        r.RimeSetProperty(sid,b'nova_plugins_gen',str(time.monotonic_ns()).encode())
+        enable_plugins.stamp = stamp
+
+def reset(name,kind=''):
     r.RimeClearComposition(sid)
     for layout in ("zrm","flypy","mspy","sogou","quanpin"):
-        r.RimeSetOption(sid,layout.encode(),layout==name)
+        r.RimeSetOption(sid,layout.encode(),layout==name and layout in ('zrm','quanpin'))
+    r.RimeSetProperty(sid,b'nova_layout',name.encode())
+    r.RimeSetProperty(sid,b'nova_layout_type',kind.encode())
+    r.RimeSetProperty(sid,b'nova_layout_dir',((data/'plugins'/name).as_posix()+'/').encode() if name!='quanpin' else b'')
     r.RimeSetOption(sid,b"english",1)
-    for option in ('shuangpin_partial','shuangpin_neighbor','shuangpin_transpose'):
-        r.RimeSetOption(sid,option.encode(),0)
+    enable_plugins()
 
 time.sleep(.3)
-if args.model_review or args.model_smoothness:
+if args.upstream_plugins:
+    import nova_upstream_plugins
+    nova_upstream_plugins.verify(globals())
+    sys.exit()
+if args.model_review or args.model_smoothness or args.gpu or args.arrow_focus:
     class ModelApi(c.Structure):
         _fields_=[('size',c.c_int),('reload',c.CFUNCTYPE(None,c.c_bool)),('status',c.CFUNCTYPE(c.c_int))]
     class Module(c.Structure):
         _fields_=[('size',c.c_int),('name',c.c_char_p),('init',c.c_void_p),('finalize',c.c_void_p),('api',c.CFUNCTYPE(c.POINTER(ModelApi)))]
     r.RimeFindModule.argtypes=[c.c_char_p];r.RimeFindModule.restype=c.POINTER(Module)
     api=r.RimeFindModule(b'nova_lm').contents.api().contents
+    if args.gpu:
+        api.reload(True)
+        for _ in range(1000):
+            if api.status() in (2,3,4): break
+            time.sleep(.02)
+        assert api.status() == 3, api.status()
+if args.arrow_focus:
+    for _ in range(1000):
+        if api.status() in (2,3,4): break
+        time.sleep(.02)
+    assert api.status() in (2,3,4), api.status()
+    import nova_arrow_focus
+    nova_arrow_focus.verify(globals())
+    sys.exit()
+if args.model_review or args.model_smoothness:
     if args.model_smoothness:
         for _ in range(1000):
             if api.status() in (2,3,4): break
@@ -127,14 +175,17 @@ if args.model_review or args.model_smoothness:
         assert actual in ((3,4) if gpu else (2,)),actual
         for raw,wanted in [('velivemedo',False),('nich',True)]:
             reset('flypy');r.RimeSetProperty(sid,b'nova_lm_history',b'-')
-            r.RimeSetOption(sid,b'shuangpin_neighbor',1);r.RimeSetOption(sid,b'shuangpin_transpose',1)
+            enable_plugins(shuangpin_neighbor=True,shuangpin_transpose=True)
             typ(raw)
             assert ('你好\x1fs\x1f' in prop('nova_tree'))==wanted,(gpu,raw,prop('nova_tree'))
             if not wanted: assert '\x1fn\x1f' not in prop('nova_tree')
             r.RimeProcessKey(sid,0xffffff,0);state()
         print('PASS model review reload',gpu,'actual status',actual,flush=True)
     sys.exit()
+nova_learned_migration.verify(globals(), persist)
 nova_literal_words.verify(globals(), persist)
+import nova_mixed_memory
+nova_mixed_memory.verify(globals(), persist)
 if persist:
     reset('flypy');typ('sb');assert 'SB' in state()
     print('PASS persisted acronym');sys.exit()
@@ -170,7 +221,7 @@ for i in range(3):
         reset('flypy');typ('sb');assert 'SB' not in state()
 reset('flypy');typ('sb');print('learned',state(),repr(prop('nova_tree')),flush=True)
 assert 'SB' in state()
-assert 'SB\t3' in (user/'nova_acronyms.txt').read_text()
+assert nova_literal_words.spelling_counts(globals()).get('SB') == '3'
 
 # Mouse actions have integer labels beyond the physical number keys.
 reset('quanpin');typ('rengongzhineng')
@@ -193,7 +244,8 @@ def alternatives():
 
 def fresh(raw, **options):
     reset('flypy');r.RimeSetProperty(sid,b'nova_lm_history',b'-')
-    for key,value in options.items(): r.RimeSetOption(sid,key.encode(),value)
+    r.RimeSetOption(sid,b'english',options.pop('english',True))
+    if options: enable_plugins(**options)
     typ(raw)
 
 # Ambiguous mixed input must not retranslate an unrelated Chinese prefix.
@@ -275,7 +327,7 @@ for raw,expected,word in [
         assert commit()==expected
     fresh(raw);assert commit(0xff0d)==raw
 # Choosing a Chinese word on either side of English keeps the English block.
-# The focused raw caret remains at that word; insert/delete there, then commit.
+# 1.0.6 advances after selecting a whole block. Click back to edit at the old boundary.
 for click in [False,True]:
     raw='ngrhwoforkyigezijiysma';fresh(raw)
     r.RimeSetProperty(sid,b'nova_cursor',b'20');r.RimeProcessKey(sid,0xffd1,0);state()
@@ -285,6 +337,8 @@ for click in [False,True]:
         r.RimeSetProperty(sid,b'nova_pick',str(choice).encode());assert commit(0xffd1) is None
     else: assert commit(ord(str(choice))) is None
     assert state()[0]=='能让我fork一个'+chosen+'用吗',state()
+    assert prop('nova_cursor')=='24' and prop('nova_qp_caret')=='22:24'
+    r.RimeSetProperty(sid,b'nova_qp_click',b'18');r.RimeProcessKey(sid,0xffd1,0);state()
     typ('ma');assert prop('nova_qp_raw')=='ngrhwoforkyigezijimaysma'
     for _ in range(2):r.RimeProcessKey(sid,0xff08,0);state()
     check_mixed(raw,'能让我fork一个'+chosen+'用吗','fork')
@@ -311,23 +365,24 @@ for layout in ['zrm','flypy','mspy','sogou','quanpin']:
         typ('ma');assert commit()=='你7吗'
 print('PASS keypad editable digits: all layouts, English on/off, middle insertion, backspace, Enter and Space',flush=True)
 for raw,word in [('um','什么'),('zm','怎么'),('kp','可怕'),('ywt','有问题')]:
-    fresh(raw);before=state()[0]
-    fresh(raw,shuangpin_partial=1)
+    fresh(raw);before=state()[:1]
+    reset('flypy');enable_plugins('sp-jianpin',shuangpin_partial=True);typ(raw)
     assert word in state(),(raw,state())
     assert word==state()[0] or word in [x[0] for x in alternatives()],(raw,prop('nova_tree'))
     assert prop('nova_qp_raw')==raw
     print('abbreviation',raw,before,'->',state()[:5],flush=True)
-fresh('ywt',shuangpin_partial=1)
+reset('flypy');enable_plugins('sp-jianpin',shuangpin_partial=True);typ('ywt')
 label=next(i+1 for i,alt in enumerate(alternatives()) if alt[0]=='有问题')
 assert commit(ord(str(label)))=='有问题'
 for name in ['mspy','sogou']:
-    reset(name);r.RimeSetOption(sid,b'shuangpin_partial',1);typ('m;')
+    reset(name);enable_plugins(shuangpin_partial=True);typ('m;')
     assert prop('nova_qp_raw')=='m;' and prop('nova_tree_input')=='my',(name,prop('nova_tree_input'))
 
 # Lowercase ui supplies a literal alternative at its own span. Uppercase
 # letters retain their original auxiliary-code role, including Shift keysyms.
 fresh('ui');assert state()[0]=='是' and 'UI' in state()
-assert commit(ord('1'))=='UI'
+label=next(i+1 for i,a in enumerate(alternatives()) if a[:2]==['UI','e'])
+assert commit(ord(str(label)))=='UI'
 fresh('niuiyzwfti');original=state()[0]
 fresh('niuiyzwfti')
 assert not any('UI' in a[0] for a in alternatives())
@@ -372,8 +427,7 @@ for raw,option,marker in [('nihv','shuangpin_neighbor','n'),('nich','shuangpin_t
     if raw=='nhic':
         r.RimeSetProperty(sid,b'nova_pick',str(label).encode());assert commit(0xffd1)=='你好'
     else: assert commit(ord(str(label)))=='你好'
-    picked=(user/'nova_picked.txt').read_text(encoding='utf-8')
-    assert '你好' in picked
+    assert any(code.startswith('~nova.learned/nihk/') and text=='你好' for code,text,_ in nova_literal_words.user_entries(globals()))
     fresh(raw);assert '你好' not in state(),(raw,state())
 print('PASS independent neighbor/transposition, numeric/click acceptance, corrected-code learning; elapsed',round(time.perf_counter()-started,3),flush=True)
 # The reported sentences must not be flooded by whole-sentence guesses or

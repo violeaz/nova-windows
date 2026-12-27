@@ -25,7 +25,7 @@ call :find_vs || exit /b 1
 echo [build] == ggml dynamic backends (NOVA_GGML_VULKAN=%NOVA_GGML_VULKAN%)
 set "GGML_NEED_BUILD=0"
 set "GGML_BUILT_VK=0"
-if not exist "%R%\ggml-install\bin\ggml.dll" set "GGML_NEED_BUILD=1"
+for %%f in (ggml.dll ggml-base.dll ggml-cpu-x64.dll) do if not exist "%R%\ggml-install\bin\%%f" set "GGML_NEED_BUILD=1"
 if exist "%R%\ggml-install\.nova-ggml-vulkan" (
   set /p GGML_BUILT_VK=<"%R%\ggml-install\.nova-ggml-vulkan"
 )
@@ -37,29 +37,19 @@ if "%NOVA_GGML_VULKAN%"=="1" if not exist "%R%\ggml-install\bin\ggml-vulkan.dll"
 
 echo [build] == rime.dll
 if not exist "%LR%\plugins\nova-lm" mkdir "%LR%\plugins\nova-lm"
-copy /y "%M%\nova-lm\nova_lm.cc" "%LR%\plugins\nova-lm\" >nul || goto fail
-copy /y "%M%\nova-lm\tree_lm.h" "%LR%\plugins\nova-lm\" >nul || goto fail
-if exist "%M%\nova-lm\tree_lm_iface.h" (
-  echo [build] Using upstream nova-lm backend. Legacy nova-lm-windows.patch only applies to the previous shared sources.
-  copy /y "%M%\nova-lm\tree_lm_iface.h" "%LR%\plugins\nova-lm\" >nul || goto fail
-  copy /y "%M%\nova-lm\beam_policy.h" "%LR%\plugins\nova-lm\" >nul || goto fail
-  copy /y "%M%\nova-lm\mixed_tokenizer.h" "%LR%\plugins\nova-lm\" >nul || goto fail
-  copy /y "%M%\nova-lm\nova_context_helpers.h" "%LR%\plugins\nova-lm\" >nul || goto fail
-  copy /y "%M%\nova-lm\build-win.cmake" "%LR%\plugins\nova-lm\CMakeLists.txt" >nul || goto fail
-  if exist "%~dp0patches\nova_backend_win.h" copy /y "%~dp0patches\nova_backend_win.h" "%LR%\plugins\nova-lm\" >nul || goto fail
-  if exist "%~dp0patches\nova-lm-gpu-backend.patch" (
-    git -C "%LR%" apply --directory=plugins/nova-lm --unsafe-paths "%~dp0patches\nova-lm-gpu-backend.patch" || goto fail
-  )
-) else (
-  copy /y "%M%\nova-lm\build-win.cmake" "%LR%\plugins\nova-lm\" >nul || goto fail
-  copy /y "%W%\include\NovaModelApi.h" "%LR%\plugins\nova-lm\" >nul || goto fail
-  git -C "%LR%" apply --directory=plugins/nova-lm "%~dp0nova-lm-windows.patch" || goto fail
-  copy /y "%LR%\plugins\nova-lm\build-win.cmake" "%LR%\plugins\nova-lm\CMakeLists.txt" >nul || goto fail
+for %%f in (nova_lm.cc tree_lm.h tree_lm_iface.h beam_policy.h mixed_tokenizer.h nova_context_helpers.h) do (
+  copy /y "%M%\nova-lm\%%f" "%LR%\plugins\nova-lm\" >nul || goto fail
 )
+copy /y "%M%\nova-lm\build-win.cmake" "%LR%\plugins\nova-lm\CMakeLists.txt" >nul || goto fail
+copy /y "%~dp0patches\nova_backend_win.h" "%LR%\plugins\nova-lm\" >nul || goto fail
+copy /y "%W%\include\NovaModelApi.h" "%LR%\plugins\nova-lm\" >nul || goto fail
+rem Apply the upstream GPU backend first. The review filter and ModelApi extend that implementation.
+git -C "%LR%" apply --directory=plugins/nova-lm "%~dp0patches\nova-lm-gpu-backend.patch" || goto fail
+git -C "%LR%" apply --directory=plugins/nova-lm "%~dp0nova-lm-windows.patch" || goto fail
 rem Nova patch on librime (nova-macos\nova-lm\librime-nova.patch). Skip if already applied; reset src/ if an older patch was applied.
 git -C "%LR%" apply --reverse --check "%M%\nova-lm\librime-nova.patch" >nul 2>&1 || (git -C "%LR%" checkout -- src/ && git -C "%LR%" apply "%M%\nova-lm\librime-nova.patch") || goto fail
 rem Nova generational/bounded GC patch on librime-lua (eliminates per-keystroke full GC stutter).
-if exist "%M%\nova-lm\librime-lua-gc.patch" git -C "%R%\src\librime-lua" apply --reverse --check "%M%\nova-lm\librime-lua-gc.patch" >nul 2>&1 || (git -C "%R%\src\librime-lua" checkout -- src/ && git -C "%R%\src\librime-lua" apply "%M%\nova-lm\librime-lua-gc.patch") || goto fail
+git -C "%R%\src\librime-lua" apply --reverse --check "%M%\nova-lm\librime-lua-gc.patch" >nul 2>&1 || (git -C "%R%\src\librime-lua" checkout -- src/ && git -C "%R%\src\librime-lua" apply "%M%\nova-lm\librime-lua-gc.patch") || goto fail
 call :librime || goto fail
 
 echo [build] == weasel x64
@@ -73,7 +63,7 @@ if not exist "%W%\lib64" mkdir "%W%\lib64"
 copy /y "%LR%\dist\include\rime_*.h" "%W%\include\" >nul || goto fail
 copy /y "%LR%\dist\lib\rime.lib" "%W%\lib64\" >nul || goto fail
 copy /y "%LR%\dist\lib\rime.dll" "%W%\output\" >nul || goto fail
-if exist "%LR%\dist\bin\rime_deployer.exe" copy /y "%LR%\dist\bin\rime_deployer.exe" "%W%\output\" >nul || goto fail
+copy /y "%LR%\dist\bin\rime_deployer.exe" "%W%\output\" >nul || goto fail
 del /f /q "%W%\output\ggml*.dll" >nul 2>&1
 copy /y "%R%\ggml-install\bin\ggml.dll" "%W%\output\" >nul || goto fail
 copy /y "%R%\ggml-install\bin\ggml-base.dll" "%W%\output\" >nul || goto fail
@@ -154,7 +144,7 @@ call "%VCVARS%" x64 %VCVARS_TOOLSET% >nul || exit /b 1
 set "PATH=%CMAKEBIN%;%NINJABIN%;%PATH%"
 set "_CL_=%_CL_% /utf-8"
 set "LRF=%LR:\=/%"
-cmake -S "%LR%" -B "%LR%\build" -G Ninja -DCMAKE_BUILD_TYPE:STRING=Release "-DCMAKE_USER_MAKE_RULES_OVERRIDE:PATH=%LRF%/cmake/c_flag_overrides.cmake" "-DCMAKE_USER_MAKE_RULES_OVERRIDE_CXX:PATH=%LRF%/cmake/cxx_flag_overrides.cmake" -DCMAKE_EXE_LINKER_FLAGS_INIT:STRING=-llibcmt -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_STATIC=ON -DBUILD_SHARED_LIBS=ON -DBUILD_TEST=OFF -DENABLE_LOGGING=ON "-DCMAKE_PREFIX_PATH:PATH=%LRF%" "-DCMAKE_INSTALL_PREFIX:PATH=%LRF%/dist" "-DNOVA_GGML_DIR:PATH=%GGML_PATH%" -DNOVA_GGML_SHARED=%GGML_SHARED% > "%R%\build-librime.log" 2>&1 || (type "%R%\build-librime.log" & exit /b 1)
+cmake -S "%LR%" -B "%LR%\build" -G Ninja -DCMAKE_BUILD_TYPE:STRING=Release "-DCMAKE_USER_MAKE_RULES_OVERRIDE:PATH=%LRF%/cmake/c_flag_overrides.cmake" "-DCMAKE_USER_MAKE_RULES_OVERRIDE_CXX:PATH=%LRF%/cmake/cxx_flag_overrides.cmake" -DCMAKE_EXE_LINKER_FLAGS_INIT:STRING=-llibcmt -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_STATIC=ON -DBUILD_SHARED_LIBS=ON -DBUILD_TEST=OFF -DENABLE_LOGGING=ON "-DBoost_INCLUDE_DIR:PATH=%BOOST_ROOT%" "-DCMAKE_PREFIX_PATH:PATH=%LRF%" "-DCMAKE_INSTALL_PREFIX:PATH=%LRF%/dist" "-DNOVA_GGML_DIR:PATH=%GGML_PATH%" -DNOVA_GGML_SHARED=%GGML_SHARED% > "%R%\build-librime.log" 2>&1 || (type "%R%\build-librime.log" & exit /b 1)
 cmake --build "%LR%\build" --target install -j 8 >> "%R%\build-librime.log" 2>&1 || (type "%R%\build-librime.log" & exit /b 1)
 findstr /c:"rime_plugins_modules: lua;nova_lm;octagram" "%R%\build-librime.log" >nul || (echo [build] librime plugins missing, see build-librime.log & exit /b 1)
 endlocal

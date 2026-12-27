@@ -44,7 +44,11 @@ function M.parts(raw, name, tables)
                     or not syllable(tables,name,part:sub(3,4))))
             -- Only a previously learned whole word claims uppercase input;
             -- otherwise capitals retain their auxiliary-code meaning.
-            local word = remembered.get(lookup) or (part==lookup and (part ~= "ui" or #raw == 2)
+            -- A learned two-letter spelling that is also a complete Chinese
+            -- syllable remains contextual in a sentence. Exact mixed phrases
+            -- and manual lookup retain the user's confirmed English choice.
+            local personal=(#part~=2 or #raw==2 or not syllable(tables,name,lookup)) and remembered.get(lookup)
+            local word = personal or (part==lookup and (part ~= "ui" or #raw == 2)
                 and (acronyms[part] or spelling.embedded(part,invalid_pair)))
             tail = paths[i + size]
             -- Prefer complete syllable boundaries before rewarding an English

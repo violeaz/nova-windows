@@ -1,0 +1,63 @@
+--- a/lua/nova_hooks.lua
++++ b/lua/nova_hooks.lua
+@@ -684,6 +684,9 @@
+     if idx ~= math.floor(idx) or idx < 1 or idx > #lines then return false end
+     local fields = split_str(lines[idx], "\t")
+     if #fields < 5 then return false end
++    -- Arrow and page navigation already includes the hook's reviewed items.
++    -- Do not append them a second time to each new page.
++    if fields[1]:find("f", 1, true) and require("nova_windows_alternatives").cycle_index(c) then return false end
+ 
+     local b_from = tonumber(fields[2]) or 0
+     local b_to = tonumber(fields[3]) or 0
+@@ -832,6 +835,21 @@
+     return out
+ end
+ 
++-- Only the optional typo hook can submit reviewed spans. Proposals are
++-- per filter call, never exposed through the cross-plugin service registry.
++local review
++local function review_alt(text, code, kind)
++    if not review or active_hook_name ~= "on_filter" or #review >= 12 then return false end
++    if type(code) ~= "string" or type(text) ~= "string" or (kind ~= "n" and kind ~= "s")
++        or #code ~= #active_ctx.input or #code > 16 or not code:match("^[a-z;]+$")
++        or #text > 24 or utf8.len(text) ~= #code / 2 then return false end
++    for _, cp in utf8.codes(text) do
++        if cp < 0x3400 or cp > 0x9fff then return false end
++    end
++    review[#review+1] = kind .. "\t" .. code .. "\t" .. text
++    return true
++end
++
+ local function make_nova_api(plugin)
+     local id, dir = plugin.id, plugin.dir
+ 
+@@ -932,6 +950,7 @@
+         id = id,
+         dir = dir,
+         read_file = read_file,
++        windows_review = id == "sp-context-typos" and review_alt or nil,
+         settings = settings_proxy,
+         get_setting = function(k, fallback)
+             local v = plugin.settings and plugin.settings[k]
+@@ -1487,6 +1506,7 @@
+ function filter.func(translation, env)
+     local ctx = env.engine.context
+     M.sync(ctx)
++    ctx:set_property("nova_review_proposals", "")
+     local has_filter = false
+     for _, p in ipairs(plugins) do
+         if not p.disabled and type(p.hooks.on_filter) == "function" then
+@@ -1528,7 +1548,12 @@
+         if not p.disabled and plugin_allows_point(p, "filter") and type(p.hooks.on_filter) == "function" then
+             local view = {}
+             for i = 1, #cands do view[i] = make_cand_proxy(cands[i]) end
++            review = p.id == "sp-context-typos" and {} or nil
+             local ok, res = call_hook(env, ctx, p, "on_filter", p.hooks.on_filter, view, c_proxy)
++            if ok and review and #review > 0 then
++                ctx:set_property("nova_review_proposals", table.concat(review, "\n"))
++            end
++            review = nil
+             if ok and type(res) == "table" then
+                 local unwrapped = unwrap_cands(res)
+                 if has_tree then

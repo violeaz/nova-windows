@@ -1,8 +1,9 @@
 -- Run from the repository root with Lua 5.4 or later.
 -- Optional first argument: directory containing nova_windows_mixed.lua.
 package.path = (arg[1] or "nova/lua") .. "/?.lua;" .. package.path
+local learned={}
 package.preload.nova_windows_acronyms = function()
-    return { get = function() return nil end }
+    return { get = function(raw) return learned[raw] end }
 end
 package.preload.nova_windows_english = function()
     return { embedded = function() return nil end }
@@ -50,5 +51,16 @@ for _, raw in ipairs({ "abcdef", "ghijkl", "mnopqr" }) do
         end
         assert(cursor == #input and words == 1)
     end
+end
+for key in pairs(mixed.acronyms) do mixed.acronyms[key]=nil end
+for _,pair in ipairs({"ab","gh","mn"}) do
+    learned[pair]=pair:upper()
+    local tables={sp={test={[pair]="first",zz="last"}},sp_first={test={}},code={first=pair,last="zz"}}
+    assert(mixed.parts(pair,"test",tables)[1].word==pair:upper())
+    assert(mixed.parts(pair.."zz","test",tables)==nil)
+    assert(mixed.parts("zz"..pair.."zz","test",tables)==nil)
+    assert(mixed.parts("zz"..pair:upper().."zz","test",tables)==nil)
+    tables.sp.test[pair]=nil
+    assert(mixed.parts("zz"..pair.."zz","test",tables)[2].word==pair:upper())
 end
 print("PASS synthetic syllable boundaries and literal spans")

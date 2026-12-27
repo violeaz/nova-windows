@@ -15,16 +15,16 @@
 #define VERSION_MINOR 0
 #endif
 #ifndef VERSION_PATCH
-#define VERSION_PATCH 5
+#define VERSION_PATCH 6
 #endif
 #ifndef VERSION_BUILD
-#define VERSION_BUILD 6
+#define VERSION_BUILD 2
 #endif
 #ifndef FILE_VERSION
-#define FILE_VERSION "1.0.5.6"
+#define FILE_VERSION 1.0.6.2
 #endif
 #ifndef PRODUCT_VERSION
-#define PRODUCT_VERSION 1.0.5.6
+#define PRODUCT_VERSION 1.0.6.2
 #endif
 
 LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED
@@ -51,7 +51,7 @@ BEGIN
             VALUE "Comments", "Nova 星语输入法插件中心与在线市场"
             VALUE "CompanyName", "nova-ime"
             VALUE "FileDescription", "Nova 插件中心"
-            VALUE "FileVersion", FILE_VERSION
+            VALUE "FileVersion", STRZ(FILE_VERSION)
             VALUE "InternalName", "NovaPlugins"
             VALUE "LegalCopyright", "© 2026 nova-ime · GPL-3.0"
             VALUE "OriginalFilename", "NovaPlugins.exe"

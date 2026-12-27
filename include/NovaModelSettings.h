@@ -2,15 +2,13 @@
 
 #include <windows.h>
 #include <NovaModelApi.h>
+#include <NovaOptions.h>
 #include <WeaselConstants.h>
 
 namespace nova {
 
 inline bool model_gpu() {
-  DWORD gpu = 0, bytes = sizeof(gpu);
-  return RegGetValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, L"NovaModelGpu",
-                      RRF_RT_REG_DWORD, nullptr, &gpu, &bytes) == ERROR_SUCCESS &&
-         gpu != 0;
+  return inference_backend() == L"vulkan";
 }
 
 inline bool set_model_gpu(bool gpu) {

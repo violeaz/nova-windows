@@ -18,7 +18,7 @@
 Unicode true
 
 !ifndef NOVA_VERSION
-!define NOVA_VERSION 1.0.5.4-custom-0.1
+!define NOVA_VERSION 1.0.6.2
 !endif
 
 !define NOVA_ROOT "$INSTDIR\nova-${NOVA_VERSION}"
@@ -35,7 +35,7 @@ InstallDir "$PROGRAMFILES64\Nova"
 
 ; VIProductVersion 必须是四段（x.x.x.x）；package.sh 按 NOVA_VERSION 补齐后传进来
 !ifndef NOVA_VI_VERSION
-!define NOVA_VI_VERSION "1.0.5.4"
+!define NOVA_VI_VERSION "1.0.6.2"
 !endif
 VIProductVersion "${NOVA_VI_VERSION}"
 VIAddVersionKey /LANG=2052 "CompanyName" "nova-ime"
@@ -44,7 +44,9 @@ VIAddVersionKey /LANG=2052 "FileDescription" "Nova 星语输入法安装程序"
 VIAddVersionKey /LANG=2052 "FileVersion" "${NOVA_VERSION}"
 VIAddVersionKey /LANG=2052 "LegalCopyright" "© 2026 nova-ime · GPL-3.0 · 源自 RIME 小狼毫（式恕堂）"
 
+!ifndef MUI_ICON
 !define MUI_ICON ..\resource\weasel.ico
+!endif
 !define MUI_ABORTWARNING
 SetCompressor /SOLID lzma
 RequestExecutionLevel admin

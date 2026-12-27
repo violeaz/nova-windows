@@ -134,12 +134,7 @@ size_t PipeChannelBase::_WritePipe(HANDLE pipe, size_t s, char* b) {
     ::SetLastError(err == ERROR_SUCCESS ? ERROR_WRITE_FAULT : err);
     _ThrowLastError;
   }
-  // Never call blocking FlushFileBuffers on client UI threads: FlushFileBuffers
-  // ignores FILE_FLAG_OVERLAPPED and hangs forever if the server pipe is stuck
-  // (rime/weasel#1878, #1822). The client immediately reads the reply with
-  // timeout.
-  if (!client_pipe)
-    ::FlushFileBuffers(pipe);
+  // Do not wait for the peer to consume a reply on an input thread.
   return lwritten;
 }
 

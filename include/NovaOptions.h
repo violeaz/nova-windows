@@ -45,6 +45,8 @@ struct Toggle {
   bool default_on;
 };
 
+// 只有前面三个选项由本体控制。后面的旧选项仍下发 false，清掉旧会话状态。
+inline constexpr size_t kCoreToggleCount = 3;
 inline const Toggle kToggles[] = {
     {ID_NOVA_FULL_SHAPE, "full_shape", L"NovaFullShape"},
     {ID_NOVA_ASCII_PUNCT, "ascii_punct", L"NovaAsciiPunct"},
@@ -125,9 +127,11 @@ inline void set_layout(const wchar_t* key) {
 // quanpin_partial、fuzzy_*）统一固定下发关闭，避免 1.0.5.5
 // 升级用户残留界面无法关闭的幽灵开关。
 inline bool is_core_toggle(const char* option) {
-  return option &&
-         (strcmp(option, "full_shape") == 0 ||
-          strcmp(option, "ascii_punct") == 0 || strcmp(option, "english") == 0);
+  if (option)
+    for (size_t i = 0; i < kCoreToggleCount; ++i)
+      if (strcmp(option, kToggles[i].option) == 0)
+        return true;
+  return false;
 }
 
 inline bool toggle(const Toggle& t) {
@@ -141,6 +145,8 @@ inline bool toggle(const Toggle& t) {
 }
 
 inline void set_toggle(const Toggle& t, bool on) {
+  if (!is_core_toggle(t.option))
+    return;
   DWORD v = on ? 1 : 0;
   RegSetKeyValueW(HKEY_CURRENT_USER, WEASEL_REG_KEY, t.value_name, REG_DWORD,
                   &v, sizeof(v));
@@ -351,6 +357,8 @@ inline void set_auto_fix_chars(DWORD chars) {
 // 环境变量 NOVA_BACKEND 可在单进程内覆盖注册表值。
 inline std::wstring inference_backend() {
   const std::wstring v = reg_string(L"NovaBackend");
+  if (v.empty() && reg_dword(L"NovaModelGpu", 0))
+    return L"vulkan";
   if (v == L"vulkan" || v == L"auto")
     return v;
   return L"cpu";

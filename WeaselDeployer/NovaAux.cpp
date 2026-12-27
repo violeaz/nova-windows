@@ -202,14 +202,17 @@ bool Builder::run(const std::wstring& scheme) {
       nova_store::builtin_dir(), nova_store::user_dir(), wtou8(scheme), "aux");
   if (!plugin)
     return fail(L"找不到辅助码插件 " + scheme + L"，或者它的文件坏了。");
+  auto table = plugin->dir / L"codes.tsv";
+  if (!fs::exists(table)) table = nova_plugins::payload_path(plugin->dir, "aux.tsv");
+  if (!fs::exists(table)) table = plugin->dir / L"aux.tsv";
 
   set(0);
   fs::create_directories(user, ec);
   std::string missing;
   const bool generated = generate(
-      aux_dir() / L"nova_wx.base.txt", plugin->dir / L"codes.tsv",
-      plugin->label, user / kSources[0], user / kSources[1],
-      [this](double p) { set(0, p); }, &missing);
+      aux_dir() / L"nova_wx.base.txt", table, plugin->label,
+      user / kSources[0], user / kSources[1], [this](double p) { set(0, p); },
+      &missing);
   auto drop_sources = [&] {
     for (const auto* f : kSources)
       remove_quietly(user / f);

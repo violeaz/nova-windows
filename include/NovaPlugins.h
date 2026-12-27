@@ -2348,6 +2348,15 @@ struct Folder {
   std::vector<std::string> errors;
 };
 
+// AUX is a DOS device name even with an extension. Keep the portable manifest
+// and checksum key, but store its payload under a normal Windows filename.
+inline fs::path payload_path(const fs::path& dir, const std::string& name) {
+#ifdef _WIN32
+  if (name == "aux.tsv") return dir / "_aux.tsv";
+#endif
+  return dir / fs::u8path(name);
+}
+
 // 文件夹里的文件（不含 manifest.yaml）。子文件夹、链接算错误。
 // 对 model.gguf 改用 64 KB 流式 SHA-256，仅保留前 4 字节供魔数校验，
 // 避免数百 MB 模型文件整份进入内存。
@@ -2360,7 +2369,7 @@ inline Folder read_folder(const fs::path& dir) {
     entries.emplace_back(u8name(it->path()), it->path());
   std::sort(entries.begin(), entries.end());
   for (const auto& e : entries) {
-    const std::string& name = e.first;
+    const std::string name = e.first == "_aux.tsv" ? "aux.tsv" : e.first;
     if (ignored_name(name) || name == "manifest.yaml")
       continue;
     std::error_code sec;
@@ -2386,6 +2395,10 @@ inline Folder read_folder(const fs::path& dir) {
       }
     }
     std::string data;
+    if (out.files.count(name)) {
+      out.errors.push_back(name + u8"：重复的数据文件");
+      continue;
+    }
     if (read_file(e.second, &data))
       out.files[name] = std::move(data);
     else
@@ -2876,11 +2889,11 @@ inline ImportResult install_folder(
       break;
     if (f.hashes.count(kv.first)) {
       std::error_code cec;
-      fs::copy_file(root / fs::u8path(kv.first), staging / fs::u8path(kv.first),
+      fs::copy_file(payload_path(root, kv.first), payload_path(staging, kv.first),
                     fs::copy_options::overwrite_existing, cec);
       written = !cec;
     } else {
-      written = write_file(staging / fs::u8path(kv.first), kv.second);
+      written = write_file(payload_path(staging, kv.first), kv.second);
     }
   }
   const fs::path target = user / fs::u8path(id);
@@ -2910,10 +2923,11 @@ inline ImportResult install_folder(
 
 // MARK: - 开关
 
-// 默认开的内置插件：原来就有的四种双拼和三种辅助码。后加的内置方案默认关，在「插件」页打开。
+// 沿用原有双拼、辅助码和双拼单键出字。其余内置插件由用户在插件中心启用。
 inline bool default_on(const std::string& id) {
   static const std::set<std::string> v = {
-      "zrm", "flypy", "mspy", "sogou", "aux-zrm", "aux-flypy", "aux-moqi"};
+      "zrm", "flypy", "mspy", "sogou", "aux-zrm", "aux-flypy", "aux-moqi",
+      "sp-single-letter"};
   return v.count(id) > 0;
 }
 
